@@ -156,11 +156,16 @@ final class TcpStream: ByteStream, @unchecked Sendable {
     private let readLock = NSLock()
     private let writeLock = NSLock()
 
-    init(fd: Int32, timeoutSeconds: Int = kIoTimeoutSeconds) {
+    init(fd: Int32, timeoutSeconds: Int = kIoTimeoutSeconds) throws {
         self.fd = fd
         #if canImport(Darwin)
         var yes: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        guard Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            let e = errno
+            self.fd = -1
+            Darwin.close(fd)
+            throw Ap2pError.transport("setsockopt SO_NOSIGPIPE failed (errno \(e))")
+        }
         #endif
         var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -249,6 +254,15 @@ final class TcpStream: ByteStream, @unchecked Sendable {
         while let ai = cur {
             let s = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
             if s >= 0 {
+                #if canImport(Darwin)
+                var yes: Int32 = 1
+                if Darwin.setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+                    lastErr = errno
+                    Darwin.close(s)
+                    cur = ai.pointee.ai_next
+                    continue
+                }
+                #endif
                 // Non-blocking connect with poll timeout
                 let flags = fcntl(s, F_GETFL, 0)
                 _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
@@ -275,7 +289,7 @@ final class TcpStream: ByteStream, @unchecked Sendable {
                 }
                 if ok {
                     _ = fcntl(s, F_SETFL, flags)
-                    return TcpStream(fd: s, timeoutSeconds: timeoutSeconds)
+                    return try TcpStream(fd: s, timeoutSeconds: timeoutSeconds)
                 }
                 Darwin.close(s)
             }

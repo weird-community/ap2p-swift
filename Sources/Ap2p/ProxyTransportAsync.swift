@@ -216,16 +216,26 @@ final class AsyncTcpStream: AsyncByteStream, @unchecked Sendable {
     private var activeSourceCount = 0
     private var pendingCloseFd: Int32 = -1
 
-    init(fd: Int32, timeoutSeconds: Int = kIoTimeoutSeconds) {
+    init(fd: Int32, timeoutSeconds: Int = kIoTimeoutSeconds) throws {
         self.fd = fd
         self.q = DispatchQueue(label: "ap2p.tcp.\(UUID().uuidString)")
         self.readTimeoutSeconds = timeoutSeconds
         self.writeTimeoutSeconds = timeoutSeconds
         let flags = fcntl(fd, F_GETFL, 0)
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            let e = errno
+            self.fd = -1
+            Darwin.close(fd)
+            throw Ap2pError.transport("fcntl O_NONBLOCK failed (errno \(e))")
+        }
         #if canImport(Darwin)
         var yes: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        guard Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            let e = errno
+            self.fd = -1
+            Darwin.close(fd)
+            throw Ap2pError.transport("setsockopt SO_NOSIGPIPE failed (errno \(e))")
+        }
         #endif
     }
 
@@ -335,34 +345,47 @@ final class AsyncTcpStream: AsyncByteStream, @unchecked Sendable {
         for item in resolved {
             let s = socket(item.family, item.socktype, item.proto)
             guard s >= 0 else { continue }
+            #if canImport(Darwin)
+            var yes: Int32 = 1
+            if Darwin.setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+                lastErr = errno
+                Darwin.close(s)
+                continue
+            }
+            #endif
             let flags = fcntl(s, F_GETFL, 0)
             _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
             let cr: Int32 = item.addr.withUnsafeBytes { raw in
                 connect(s, raw.bindMemory(to: sockaddr.self).baseAddress, socklen_t(raw.count))
             }
             if cr == 0 {
-                return AsyncTcpStream(fd: s, timeoutSeconds: kIoTimeoutSeconds)
+                return try AsyncTcpStream(fd: s, timeoutSeconds: kIoTimeoutSeconds)
             }
             if errno != EINPROGRESS {
                 lastErr = errno
                 Darwin.close(s)
                 continue
             }
+            var connected = false
             do {
                 try await waitWritable(fd: s, timeoutSeconds: timeoutSeconds)
                 var soErr: Int32 = 0
                 var len = socklen_t(MemoryLayout<Int32>.size)
                 if getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0 {
-                    return AsyncTcpStream(fd: s, timeoutSeconds: kIoTimeoutSeconds)
+                    connected = true
+                } else {
+                    lastErr = soErr
+                    Darwin.close(s)
                 }
-                lastErr = soErr
-                Darwin.close(s)
             } catch {
                 Darwin.close(s)
                 if Task.isCancelled {
                     throw Ap2pError.transport("connect cancelled")
                 }
                 lastErr = ETIMEDOUT
+            }
+            if connected {
+                return try AsyncTcpStream(fd: s, timeoutSeconds: kIoTimeoutSeconds)
             }
         }
         throw Ap2pError.transport("connect failed to \(host):\(port) (errno \(lastErr))")

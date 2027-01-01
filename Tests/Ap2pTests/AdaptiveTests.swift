@@ -104,6 +104,7 @@ private final class LoopbackHttpServer: @unchecked Sendable {
         self.handler = handler
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         precondition(fd >= 0)
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -138,6 +139,7 @@ private final class LoopbackHttpServer: @unchecked Sendable {
         while !isStopped() {
             let cfd = accept(listenFd, nil, nil)
             if cfd < 0 { break }
+            testConfigureNoSigPipe(cfd)
             DispatchQueue.global(qos: .userInitiated).async { self.serve(cfd) }
         }
     }
@@ -189,6 +191,11 @@ private final class LoopbackHttpServer: @unchecked Sendable {
 }
 
 final class AdaptiveTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        testIgnoreSigPipeProcessWide()
+    }
+
     func testAdaptivePinsCrossModeFallbackAndRepair() async throws {
         XCTAssertEqual(pinTransferTimeoutSeconds(0), 45)
         XCTAssertEqual(pinBlockTimeoutSeconds(65_536), 79)

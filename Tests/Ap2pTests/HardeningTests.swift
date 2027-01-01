@@ -29,6 +29,11 @@ private final class MockByteStream: ByteStream, @unchecked Sendable {
 }
 
 final class HardeningTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        testIgnoreSigPipeProcessWide()
+    }
+
     func testRedactedFormattingAndDispose() async throws {
         let cfg = try NamespaceConfig(namespace: "org.example.swift/v1")
         let sec = try RoomSecret.generate()
@@ -139,6 +144,7 @@ final class HardeningTests: XCTestCase {
     func testSocks5DomainAtyp0x03Proxy() throws {
         // Start local target HTTP server.
         let targetFd = socket(AF_INET, SOCK_STREAM, 0)
+        testConfigureNoSigPipe(targetFd)
         var yes: Int32 = 1
         setsockopt(targetFd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var tAddr = sockaddr_in()
@@ -150,6 +156,7 @@ final class HardeningTests: XCTestCase {
         let targetPort = UInt16(bigEndian: tAddr.sin_port)
 
         let proxyFd = socket(AF_INET, SOCK_STREAM, 0)
+        testConfigureNoSigPipe(proxyFd)
         setsockopt(proxyFd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var pAddr = sockaddr_in()
         pAddr.sin_family = sa_family_t(AF_INET); pAddr.sin_port = 0; pAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -170,6 +177,7 @@ final class HardeningTests: XCTestCase {
         group.enter()
         DispatchQueue.global().async {
             let cfd = Darwin.accept(targetFd, nil, nil)
+            testConfigureNoSigPipe(cfd)
             var buf = [UInt8](repeating: 0, count: 4096)
             _ = Darwin.recv(cfd, &buf, buf.count, 0)
             let body = "{\"seq\":\"1\"}"
@@ -180,6 +188,7 @@ final class HardeningTests: XCTestCase {
         DispatchQueue.global().async {
             defer { group.leave() }
             let cfd = Darwin.accept(proxyFd, nil, nil)
+            testConfigureNoSigPipe(cfd)
             var buf = [UInt8](repeating: 0, count: 256)
             _ = Darwin.recv(cfd, &buf, 3, 0)
             let okAuth: [UInt8] = [0x05, 0x00]
@@ -187,6 +196,7 @@ final class HardeningTests: XCTestCase {
             let n = Darwin.recv(cfd, &buf, buf.count, 0)
             if n >= 4 && buf[3] == 0x03 { sawAtyp03.set() }
             let ufd = socket(AF_INET, SOCK_STREAM, 0)
+            testConfigureNoSigPipe(ufd)
             var ua = sockaddr_in(); ua.sin_family = sa_family_t(AF_INET); ua.sin_port = targetPort.bigEndian; ua.sin_addr.s_addr = inet_addr("127.0.0.1")
             _ = withUnsafePointer(to: &ua) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(ufd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
             let okConn: [UInt8] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
@@ -214,6 +224,7 @@ final class HardeningTests: XCTestCase {
         XCTAssertTrue(sawAtyp03.get())
     }
 
+#if os(macOS)
     func testNwTlsStreamHttpsLoopback() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ap2p-swift-tls-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -327,6 +338,7 @@ final class HardeningTests: XCTestCase {
         }
         XCTAssertLessThan(Date().timeIntervalSince(start), 5.0)
     }
+#endif
 
     func testTrustedDirectDefaultDenyAndScrubber() {
         XCTAssertNil(scrubIceCandidate("candidate:1 1 udp 2122260223 192.0.2.55 54321 typ host", allowDirect: false))

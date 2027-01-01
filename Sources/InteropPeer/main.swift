@@ -78,6 +78,9 @@ final class TcpDcAdapter: RtcPeerAdapter, @unchecked Sendable {
         precondition(lfd >= 0, "tcp socket failed")
         var yes: Int32 = 1
         setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        #if canImport(Darwin)
+        _ = Darwin.setsockopt(lfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        #endif
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = 0
@@ -100,8 +103,27 @@ final class TcpDcAdapter: RtcPeerAdapter, @unchecked Sendable {
 
         DispatchQueue.global().async { [weak self] in
             let cfd = Darwin.accept(lfd, nil, nil)
-            Darwin.close(lfd)
-            guard let self, cfd >= 0 else { return }
+            guard let self else {
+                if cfd >= 0 { Darwin.close(cfd) }
+                return
+            }
+            self.lock.lock()
+            let shouldCloseListener = (self.listenFd == lfd)
+            if shouldCloseListener { self.listenFd = -1 }
+            self.lock.unlock()
+            if shouldCloseListener { Darwin.close(lfd) }
+            guard cfd >= 0 else { return }
+            #if canImport(Darwin)
+            var noSig: Int32 = 1
+            let rc = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+            if rc != 0 {
+                let err = errno
+                fputs("FAIL: offerer setsockopt SO_NOSIGPIPE failed (errno \(err))\n", stderr)
+                Darwin.close(cfd)
+                self.callbacks.onDcClosed()
+                return
+            }
+            #endif
             self.attachSocket(cfd)
         }
 
@@ -121,6 +143,12 @@ final class TcpDcAdapter: RtcPeerAdapter, @unchecked Sendable {
             exit(1)
         }
         let cfd = socket(AF_INET, SOCK_STREAM, 0)
+        precondition(cfd >= 0, "answerer TCP DC socket failed")
+        #if canImport(Darwin)
+        var noSig: Int32 = 1
+        let sigRc = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+        precondition(sigRc == 0, "SO_NOSIGPIPE failed")
+        #endif
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
@@ -226,6 +254,10 @@ final class TcpDcAdapter: RtcPeerAdapter, @unchecked Sendable {
         if sockFd >= 0 { Darwin.shutdown(sockFd, SHUT_RDWR); Darwin.close(sockFd); sockFd = -1 }
         if listenFd >= 0 { Darwin.close(listenFd); listenFd = -1 }
         lock.unlock()
+    }
+
+    deinit {
+        close()
     }
 }
 

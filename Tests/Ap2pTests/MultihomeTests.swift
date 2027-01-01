@@ -22,6 +22,7 @@ private final class MockMailboxHTTPServer: @unchecked Sendable {
         self.seq = startSeq
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Ap2pError.transport("socket failed") }
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -75,6 +76,7 @@ private final class MockMailboxHTTPServer: @unchecked Sendable {
         while true {
             let client = accept(listenFd, nil, nil)
             if client < 0 { break }
+            testConfigureNoSigPipe(client)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handle(client)
             }
@@ -170,6 +172,11 @@ private final class MockMailboxHTTPServer: @unchecked Sendable {
 }
 
 final class MultihomeTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        testIgnoreSigPipeProcessWide()
+    }
+
     func testMultiInviteFragmentRoundtrip() throws {
         let sec = try RoomSecret.generate()
         let eps = ["wss://op1.example/ws", "ws://examplehiddenserviceaddress.onion/ws"]
@@ -256,6 +263,7 @@ final class MultihomeTests: XCTestCase {
     func testCoverTrafficEmitsChaffWithZeroSpuriousEvents() async throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Ap2pError.transport("socket failed") }
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -373,6 +381,7 @@ private final class _MockWsRelay: @unchecked Sendable {
         while true {
             let c = accept(listenFd, nil, nil)
             if c < 0 { break }
+            testConfigureNoSigPipe(c)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handle(c)
             }

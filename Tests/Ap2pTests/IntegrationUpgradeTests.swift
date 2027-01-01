@@ -26,6 +26,7 @@ private final class MockWsRelay: @unchecked Sendable {
     init() throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Ap2pError.transport("socket failed") }
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -99,6 +100,7 @@ private final class MockWsRelay: @unchecked Sendable {
         while true {
             let cfd = accept(listenFd, nil, nil)
             if cfd < 0 { break }
+            testConfigureNoSigPipe(cfd)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleClient(cfd)
             }
@@ -304,6 +306,7 @@ private final class MockIntegrationMailboxServer: @unchecked Sendable {
     init() throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Ap2pError.transport("socket failed") }
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -360,6 +363,7 @@ private final class MockIntegrationMailboxServer: @unchecked Sendable {
         while true {
             let cfd = accept(listenFd, nil, nil)
             if cfd < 0 { break }
+            testConfigureNoSigPipe(cfd)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handle(cfd)
             }
@@ -578,6 +582,11 @@ private func waitForEvent(
 }
 
 final class IntegrationUpgradeTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        testIgnoreSigPipeProcessWide()
+    }
+
     // Item 1 + Item 6: Unicast dskey isolation & verified peer public keys
     func testUnicastDirectIsolationAndPeerPublicKeys() async throws {
         let relay = try MockWsRelay()

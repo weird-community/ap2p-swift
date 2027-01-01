@@ -12,6 +12,24 @@ import Darwin
 import Glibc
 #endif
 
+func testConfigureNoSigPipe(_ fd: Int32) {
+    #if canImport(Darwin)
+    guard fd >= 0 else { return }
+    var yes: Int32 = 1
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    #endif
+}
+
+private let _ignoreSigPipeOnce: Void = {
+    #if canImport(Darwin)
+    _ = signal(SIGPIPE, SIG_IGN)
+    #endif
+}()
+
+func testIgnoreSigPipeProcessWide() {
+    _ = _ignoreSigPipeOnce
+}
+
 private final class SwitchableTcpForwarder: @unchecked Sendable {
     enum Mode {
         case forward
@@ -30,6 +48,7 @@ private final class SwitchableTcpForwarder: @unchecked Sendable {
     private static func bindAndListen(port: UInt16) throws -> (Int32, UInt16) {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Ap2pError.transport("socket failed") }
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -145,6 +164,7 @@ private final class SwitchableTcpForwarder: @unchecked Sendable {
         while true {
             let cfd = accept(fd, nil, nil)
             if cfd < 0 { break }
+            testConfigureNoSigPipe(cfd)
             lock.lock()
             let isStopped = stopped || !accepting
             let curMode = mode
@@ -160,6 +180,7 @@ private final class SwitchableTcpForwarder: @unchecked Sendable {
             }
             let up = socket(AF_INET, SOCK_STREAM, 0)
             guard up >= 0 else { untrack(cfd); close(cfd); continue }
+            testConfigureNoSigPipe(up)
             var taddr = sockaddr_in()
             taddr.sin_family = sa_family_t(AF_INET)
             taddr.sin_port = targetPort.bigEndian
@@ -220,6 +241,7 @@ private final class SimpleRelay: @unchecked Sendable {
     init() throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Ap2pError.transport("socket failed") }
+        testConfigureNoSigPipe(fd)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
@@ -270,6 +292,7 @@ private final class SimpleRelay: @unchecked Sendable {
         while true {
             let cfd = accept(listenFd, nil, nil)
             if cfd < 0 { break }
+            testConfigureNoSigPipe(cfd)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.handleClient(cfd) }
         }
     }
@@ -470,6 +493,11 @@ private func nextEvent(
 }
 
 final class WebRTCAndReconnectTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        testIgnoreSigPipeProcessWide()
+    }
+
     func testWssRefusedAndDnsFailFast() async throws {
         let cfg = try NamespaceConfig(namespace: "org.example.wss-fastfail/v1")
         let sec = try RoomSecret.generate()
@@ -546,6 +574,7 @@ final class WebRTCAndReconnectTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(t0), 2.5)
     }
 
+#if os(macOS)
     func testWssOutageRecoveryWithAndWithoutWake() async throws {
         // Generate an ephemeral self-signed CA + leaf cert for 127.0.0.1.
         let tmpDir = FileManager.default.temporaryDirectory
@@ -706,6 +735,7 @@ final class WebRTCAndReconnectTests: XCTestCase {
         XCTAssertNotNil(joinedAfterWake, "wake() must cancel stalled in-flight wss:// connect and rejoin fast")
         XCTAssertLessThan(Date().timeIntervalSince(tWake), 2.5)
     }
+#endif
 
 #if canImport(Ap2pWebRTC)
     func testTrustedDirectRealWebRTCConverges20Of20WithSingleOffer() async throws {
