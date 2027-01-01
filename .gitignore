@@ -1,0 +1,7 @@
+.build/
+Artifacts/
+.swiftpm/
+*.xcodeproj
+.DS_Store
+
+rust/target/

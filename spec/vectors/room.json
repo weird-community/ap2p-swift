@@ -1,0 +1,38 @@
+{
+  "control": {
+    "from": "00000000000000000000000000000001",
+    "hello_envelope": "{\"cn\":\"REVGR0hJSktMTU5PUFFSUw==\",\"ct\":\"b6cbkjqLDhGQdUGRhWCIwyJXgn74x0atG2pb7qERVhcGb428m/pFzjUflMHvadIow/JqzjdEdBzRra7ydY2fdnjdHo7c4kv3KTqFe3TNYdtE3UrBhzML7qZNxP6JkX7OkVqDY9tuyTVEPCLYMJUIRm8pl2wRrCuO93JZQ5PdvChzGvtUdP9HqgaRgcbn/LsrCNLd/OgHgCIAaoWv4VFxYfvxzo0qFwxzN7qARVSYJK5w4p2kNRJGQKtPHZd172t0pRBkXJeP3cWeWZlV1ktYadymftZ+zU3Mu6YtuY15hH9FEhr0jCrjLV6ZtCLQbfQdvK7UVxdfVupkCRMZE/u7VO+QdVpeFdNC8PKqQkKcqJU=\",\"iv\":\"a1yBIgAAAAAAAAAA\",\"v\":1}",
+    "hello_plaintext": "{\"kind\":\"hello\",\"rk\":\"test\"}",
+    "namespace": "acme-chat/v1",
+    "restart_envelope": "{\"cn\":\"REVGR0hJSktMTU5PUFFSUw==\",\"ct\":\"frBH6dXWF5OlutZvzQ62vOAftzl+7lr2zJLAT4ekHVBYpexBipjaCjd3ea9DV/rVTGpwhBRxUVw54Nkjo0zTHedh0sfBGN905tgBDEsdswQ33cZtUbCAUBZ/2CXfd1yGL1Me91rQZM3Sxh5MfcuFjMJYMfbF4ot0Bb5OCO6uwKM7KlbK8Oh0ZFsKeAp4K4dfEHjZfBOopsL8me119fGv0k9IznSk0aFiLlPy+I3L1SuW3MbmOTtwQH/LMATiDOLWhIcOSxE5W06/Ybga5npKF49K/zGlJiBZtM5DfSdV25KAdCJSS/OTdMH4QB2T5z2ErbTi/3VNT2N/TdA+iS/hMt62DyYjWgb9QGPcWbvPBeo=\",\"iv\":\"a1yBIgAAAAAAAAAB\",\"v\":1}",
+    "restart_plaintext": "{\"kind\":\"restart\",\"ask\":true}",
+    "room_id": "nwVIeZ9DFuCupXYom3tC1kZIaAraBE7weQNcmfDeW9I",
+    "to": "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+  },
+  "derivations": [
+    {
+      "k_sig_a_hex": "4476593f70e45f4094e171b7bcd442e743573fa97fb5f51941ce185db857c53b",
+      "mailbox_room_id_static": "yuCzBKM4cJaw5q4DfcUqJZSa36Cuk6ezYZeKlpGQHJk",
+      "namespace": "acme-chat/v1",
+      "pubsub_topic": "CRsCgLze_Z0bvBlsuMP3-uHhYacijDSEFCB6OwNGLC8",
+      "room_id": "nwVIeZ9DFuCupXYom3tC1kZIaAraBE7weQNcmfDeW9I"
+    },
+    {
+      "k_sig_a_hex": "53741a48e62dfa9dacb080d9670a774ed1f03f879a726c55399252ed1f0f3a0c",
+      "mailbox_room_id_static": "QrsjRb-HK-6NNj8lF5-l2fIeHCNdPg6K4x0cfV1_gZw",
+      "namespace": "other.app/v2",
+      "pubsub_topic": "ufgBPw6OXay9Tdj7M0sB6h55I39eyR86oUMfSbEqgpU",
+      "room_id": "FlCS67FBul4KFwS4StrpKEoJr9BPO2fhyBc3sOau0lo"
+    }
+  ],
+  "peer_a": "00000000000000000000000000000001",
+  "peer_b": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "sealer_epoch_hex": "6b5c8122",
+  "sealer_ivs": [
+    "6b5c81220000000000000000",
+    "6b5c81220000000000000001",
+    "6b5c81220000000000000002"
+  ],
+  "secret_b64url": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8",
+  "version": 1
+}

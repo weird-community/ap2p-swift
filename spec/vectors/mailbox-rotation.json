@@ -1,0 +1,25 @@
+{
+  "blob_hex": "0255565758595a5b5c5d5e5f606be72f8067d2b1ba8c8bca8623d785d2e7fcb73cd73a2280102131df6e7857a8116b434e1930a0793231ceb724f2cabb8a74e790540620540744170ad42556f6da4018378d75f592899d8b998a1cfc991455f5ec198f2eedc0589634911d304fb2c65b82c27fe616913e57a15b8eb28ebac37888d342e9a556fe221d3aad23221074f98f620e9cc42d2fbb150a19c7bcedb1702770a1f297d8a6786bda1b8d923e07da99de789f0b76189e7a07f08c72bf44e4f7d4732a26fe8edb88fd4971a2d0a68a83c5d41c50f9282e59777583729121e47cf99f3491c54fc57209b2fa2c1ff9135eca4125d36e343ef3a20dc617c131e4b068ae298f9ef5ea02b482ffa92335c15ada1ba15b61660903fcfdd709",
+  "daily_bucket": "20452",
+  "daily_mailbox_room_id": "SGw2HzLWydjrNtk4uyThjM6NZEmTs9hoJ9As7iwfgY0",
+  "inner_json": "{\"kind\":\"msg\",\"payload\":{\"note\":\"offline hello\"}}",
+  "iv_hex": "55565758595a5b5c5d5e5f60",
+  "midday_read_buckets": [
+    "20449",
+    "20450",
+    "20451",
+    "20452"
+  ],
+  "midday_unix_s": 1767096000,
+  "midnight_read_buckets": [
+    "20450",
+    "20451",
+    "20452",
+    "20453"
+  ],
+  "namespace": "acme-chat/v1",
+  "near_midnight_unix_s": 1767138900,
+  "secret_b64url": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk8",
+  "static_mailbox_room_id": "aSRa9_AGB_LV-_zN8rDnGhKNtfkk396fVGyXXiNWOgc",
+  "version": 1
+}

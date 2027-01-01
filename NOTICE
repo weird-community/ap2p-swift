@@ -1,0 +1,12 @@
+ap2p
+Copyright 2026 The ap2p Authors
+
+Licensed under the Apache License, Version 2.0.
+
+Third-party notices:
+- Sources/Ap2pFfi/ap2p_ffi.swift includes unmodified Mozilla UniFFI generated
+  binding scaffolding under the Mozilla Public License 2.0
+  (https://mozilla.org/MPL/2.0/, source: https://github.com/mozilla/uniffi-rs).
+- The linked native archive embeds third-party Rust crates licensed under
+  permissive licenses (Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC,
+  Unicode-3.0, CC0-1.0, Zlib).

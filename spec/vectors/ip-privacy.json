@@ -1,0 +1,26 @@
+{
+  "candidates": {
+    "host_v4_dropped": true,
+    "relay_v4_in": "candidate:3 1 udp 41885439 198.51.100.10 49152 typ relay raddr 203.0.113.9 rport 54321 generation 0 network-id 2 network-cost 10",
+    "relay_v4_out": "candidate:3 1 udp 41885439 198.51.100.10 49152 typ relay raddr 0.0.0.0 rport 0 generation 0",
+    "relay_v6_in": "candidate:4 1 udp 41885439 2001:db8::10 49152 typ relay raddr 2001:db8::99 rport 54321",
+    "relay_v6_out": "candidate:4 1 udp 41885439 2001:db8::10 49152 typ relay raddr :: rport 0",
+    "srflx_v4_dropped": true
+  },
+  "mesh": {
+    "max_direct_peers": 1,
+    "members": [
+      "00000000000000000000000000000001",
+      "00000000000000000000000000000002",
+      "ffffffffffffffffffffffffffffffff"
+    ],
+    "pair_0_1_allowed": true,
+    "pair_0_2_allowed": false
+  },
+  "sdp": {
+    "raw": "v=0\r\no=- 123 2 IN IP4 192.168.1.42\r\ns=-\r\nt=0 0\r\nc=IN IP4 203.0.113.9\r\na=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\na=setup:actpass\r\na=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host generation 0 network-id 1\r\na=candidate:3 1 udp 41885439 198.51.100.10 49152 typ relay raddr 203.0.113.9 rport 54321 generation 0 network-id 2 network-cost 10\r\n",
+    "sanitized_relay_only": "v=0\r\no=- 123 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nc=IN IP4 0.0.0.0\r\na=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\na=setup:actpass\r\na=candidate:3 1 udp 41885439 198.51.100.10 49152 typ relay raddr 0.0.0.0 rport 0 generation 0\r\n",
+    "weak_hash_rejected": true
+  },
+  "version": 1
+}
