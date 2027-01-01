@@ -937,3 +937,43 @@ replay bitmaps, and prior-epoch frame counters unmodified.
   importing frame keys as non-extractable WebCrypto `CryptoKey`s and zeroing
   raw key bytes immediately. If neither encoded-transform API is available, or
   while unkeyed/cleared, media MUST fail closed (refuse setup or drop frames).
+
+## 13. Pairwise direct Sender Keys (`dskey`) & legacy key-seed import
+
+### 13.1 Pairwise unicast data (`kind: "dskey"`, binary prefix `0x03`)
+
+To send application JSON or binary frames to a single verified peer `to`
+without delivering plaintext to other room members and without advancing the
+shared group Sender Key ratchet, senders maintain an independent per-peer
+`OutboundSenderKey` / `InboundSenderKey` pair:
+
+- **Control encapsulation (`kind: "dskey"`):** Sent inside a `/ws` unicast
+  control envelope to `to` using X-Wing encapsulation to `to`'s `hello.rk` with
+  domain-separated wrap key info `"room/dskey-wrap/v1"` and AAD
+  `UTF8(namespace) ‖ "|dskey/v1|" ‖ room_id ‖ "|" ‖ from ‖ "|" ‖ to ‖ epoch(4) ‖ u64be(gen) ‖ u32be(counter) ‖ spk(32)`.
+- **Identity binding (`id_sig`):** When the sender holds a hybrid identity,
+  `dskey.id_sig` signs
+  `T(namespace, "dskey-id/v1", room_id, from, to, epoch, u64be(gen), u32be(counter), spk)`.
+  Receivers enforce strictly monotonic `gen`, retired-epoch rejection, and
+  departed-peer anti-replay floors identically to `skey`. Senders MUST keep
+  outbound `dskey` generation numbers strictly monotonic across peer departures
+  and reconnects (e.g., via an engine-global counter) so rejoined peers do not
+  reject fresh `dskey` envelopes against their retained `min_dskey_gen` floor.
+- **Direct data AAD & inner signature:**
+  - `direct_data_aad = UTF8(namespace) ‖ "|ddata/v1|" ‖ room_id ‖ "|" ‖ from ‖ "|" ‖ to`
+  - `direct_data_sig_digest = T(namespace, "room/ddata-sig/v1", room_id, from, to, iv(12), inner_bytes)`
+- **Binary framing:** Unchunked direct binary DataChannel frames (`<= 16,000`
+  bytes) use prefix byte `0x03` (`0x03 ‖ iv(12) ‖ ct ‖ tag(16)`), distinguishing
+  them from group `0x01` frames and `0x02` mailbox blobs. Larger payloads and
+  relayed direct frames reuse chunking over a dedicated per-peer direct
+  reassembler so chunk IDs cannot collide with group streams.
+
+### 13.2 Direct identity key-seed import
+
+`HybridIdentity::from_key_seeds(ed_seed, mldsa_seed)` accepts pre-existing raw
+32-byte `Ed25519` and `ML-DSA-65` private key seeds directly (without HKDF
+domain derivation), rejecting all-zero seeds, enabling migrations from prior
+single-key or dual-key identities without changing public keys or fingerprints.
+Because raw seeds bypass namespace derivation, reusing the same seeds across
+multiple namespaces produces identical, linkable public keys.
+

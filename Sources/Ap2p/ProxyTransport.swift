@@ -112,12 +112,12 @@ private func isLoopback(_ host: String) -> Bool {
 }
 
 func checkTransportSecurity(_ u: ParsedURL, allowCleartext: Bool, hasProxy: Bool = false) throws {
+    let host = u.host.lowercased()
+    if (host.hasSuffix(".onion") || host.hasSuffix(".onion.")) && !hasProxy {
+        throw Ap2pError.transport("refusing .onion connection without a proxy (prevents local DNS leak)")
+    }
     if !u.isTLS && !allowCleartext {
-        let host = u.host.lowercased()
-        if host.hasSuffix(".onion") {
-            if !hasProxy {
-                throw Ap2pError.transport("refusing cleartext .onion connection without a proxy (prevents local DNS leak)")
-            }
+        if host.hasSuffix(".onion") || host.hasSuffix(".onion.") {
             return
         }
         if !isLoopback(host) {

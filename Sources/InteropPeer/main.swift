@@ -324,7 +324,7 @@ struct InteropPeer {
             var gotS2 = false
             for await ev in events {
                 switch ev {
-                case .peerVerified(_, let fp, _):
+                case .peerVerified(_, let fp, _, _):
                     peerFp = fp
                 case .message(_, let payloadJSON):
                     guard let obj = (try? JSONSerialization.jsonObject(with: Data(payloadJSON.utf8))) as? [String: Any],
@@ -389,7 +389,7 @@ struct InteropPeer {
 
             for await ev in events {
                 switch ev {
-                case .peerVerified(_, let fp, _):
+                case .peerVerified(_, let fp, _, _):
                     peerFp = fp
                     stats.markPeerVerified()
                 case .message(_, let payloadJSON):

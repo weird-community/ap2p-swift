@@ -42,6 +42,14 @@ pub struct MailboxPollTarget {
     pub after_seq: String,
 }
 
+/// A decrypted mailbox entry preserving its rotation bucket and decimal sequence cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxPolledItem {
+    pub bucket: String,
+    pub seq: String,
+    pub value: Value,
+}
+
 /// Sans-I/O mailbox engine supporting time-bucketed rotation, `0x02` universal-padded
 /// blobs, 16-byte SHA-256 prefix deduplication, per-endpoint bucket cursors, and
 /// arbitrary-precision decimal `seq` ordering.
@@ -165,6 +173,89 @@ impl MailboxEngine {
             .collect()
     }
 
+    /// Statelessly decrypts a single `0x02` mailbox blob for `bucket` without mutating
+    /// cursors or deduplication state (for paged `replay(after/before/limit)` reads).
+    pub fn open_blob_in_bucket(&self, bucket: &str, blob: &[u8]) -> Option<Value> {
+        let mailbox_room_id = derive_mailbox_room_id(&self.secret, &self.cfg, bucket);
+        let k_mbx = derive_mailbox_key(&self.secret, &self.cfg, bucket);
+        open_mailbox_blob(
+            &self.cfg,
+            &mailbox_room_id,
+            &k_mbx,
+            blob,
+            self.max_json_depth,
+        )
+    }
+
+    /// Monotonically advances the stored cursor for `(endpoint_id, bucket)` to `seq_decimal`.
+    pub fn set_cursor_for(
+        &mut self,
+        endpoint_id: &str,
+        bucket: &str,
+        seq_decimal: &str,
+    ) -> Result<(), CoreError> {
+        let parsed = seq_decimal
+            .parse::<u128>()
+            .map_err(|_| CoreError::InvalidInput("invalid decimal mailbox seq cursor"))?;
+        let key = (endpoint_id.to_string(), bucket.to_string());
+        let prev = self.cursors.get(&key).copied().unwrap_or(0);
+        if parsed > prev {
+            self.set_cursor(key, parsed);
+        }
+        Ok(())
+    }
+
+    /// Exports all per-endpoint bucket cursors as versioned JSON for persistence across relaunches.
+    pub fn export_cursors_json(&self) -> Result<String, CoreError> {
+        let mut by_ep: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, String>> =
+            std::collections::BTreeMap::new();
+        for ((ep, bucket), seq) in &self.cursors {
+            if *seq > 0 {
+                by_ep
+                    .entry(ep.as_str())
+                    .or_default()
+                    .insert(bucket.as_str(), seq.to_string());
+            }
+        }
+        serde_json::to_string(&serde_json::json!({
+            "v": 1,
+            "cursors": by_ep,
+        }))
+        .map_err(|_| CoreError::CryptoFailure("failed to serialize mailbox cursors"))
+    }
+
+    /// Imports persisted per-endpoint bucket cursors monotonically (`max(existing, imported)`).
+    pub fn import_cursors_json(&mut self, json_str: &str) -> Result<(), CoreError> {
+        let v: Value = serde_json::from_str(json_str)
+            .map_err(|_| CoreError::InvalidInput("invalid mailbox cursors json"))?;
+        let obj = v
+            .as_object()
+            .ok_or(CoreError::InvalidInput("cursors json must be an object"))?;
+        let ver = obj
+            .get("v")
+            .and_then(Value::as_u64)
+            .ok_or(CoreError::InvalidInput("missing cursors version"))?;
+        if ver != 1 {
+            return Err(CoreError::InvalidInput("unsupported cursors version"));
+        }
+        let map = obj
+            .get("cursors")
+            .and_then(Value::as_object)
+            .ok_or(CoreError::InvalidInput("missing cursors map"))?;
+        for (ep, buckets_val) in map {
+            let buckets = buckets_val
+                .as_object()
+                .ok_or(CoreError::InvalidInput("invalid endpoint cursor map"))?;
+            for (bucket, seq_val) in buckets {
+                let seq_str = seq_val
+                    .as_str()
+                    .ok_or(CoreError::InvalidInput("cursor seq must be a string"))?;
+                self.set_cursor_for(ep, bucket, seq_str)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Processes polled items using the default single-endpoint cursor namespace (`""`).
     pub fn ingest_polled(
         &mut self,
@@ -185,6 +276,20 @@ impl MailboxEngine {
         oldest_seq: Option<&str>,
         items: &[(&str, &[u8])],
     ) -> Vec<Value> {
+        self.ingest_polled_items_for(endpoint_id, bucket, oldest_seq, items)
+            .into_iter()
+            .map(|it| it.value)
+            .collect()
+    }
+
+    /// Same as `ingest_polled_for`, returning `(bucket, seq, value)` for each decrypted item.
+    pub fn ingest_polled_items_for(
+        &mut self,
+        endpoint_id: &str,
+        bucket: &str,
+        oldest_seq: Option<&str>,
+        items: &[(&str, &[u8])],
+    ) -> Vec<MailboxPolledItem> {
         let mailbox_room_id = derive_mailbox_room_id(&self.secret, &self.cfg, bucket);
         let k_mbx = derive_mailbox_key(&self.secret, &self.cfg, bucket);
         let key = (endpoint_id.to_string(), bucket.to_string());
@@ -231,7 +336,11 @@ impl MailboxEngine {
                     }
                     self.seen_order.push_back(dedup_id);
                 }
-                out.push(val);
+                out.push(MailboxPolledItem {
+                    bucket: bucket.to_string(),
+                    seq: (*seq_str).to_string(),
+                    value: val,
+                });
             }
         }
         self.set_cursor(key, cursor);

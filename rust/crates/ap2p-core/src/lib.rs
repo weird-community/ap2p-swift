@@ -38,11 +38,11 @@ pub use delegation::{
 pub use derivations::{is_valid_peer_id, RoomSecret};
 pub use error::CoreError;
 pub use identity::{
-    encode_multi_invite_fragment, parse_multi_invite_fragment, verify_identity_assertion_keys,
-    verify_skey_identity_sig, Fingerprint, HybridIdentity, InviteData, SkeyIdentitySig,
-    MAX_INVITE_ENDPOINTS, MAX_INVITE_ENDPOINT_LEN,
+    encode_multi_invite_fragment, parse_multi_invite_fragment, verify_dskey_identity_sig,
+    verify_identity_assertion_keys, verify_skey_identity_sig, Fingerprint, HybridIdentity,
+    InviteData, PeerPublicKeys, SkeyIdentitySig, MAX_INVITE_ENDPOINTS, MAX_INVITE_ENDPOINT_LEN,
 };
-pub use mailbox::MailboxEngine;
+pub use mailbox::{MailboxEngine, MailboxPolledItem};
 pub use media::{
     compute_group_safety_number, compute_peer_safety_number, decode_sframe_header,
     derive_media_epoch_key, derive_sframe_key_salt, encode_sframe_header, format_u64_hex,

@@ -79,6 +79,24 @@ public final class HybridIdentity: @unchecked Sendable, CustomStringConvertible,
         do { return HybridIdentity(raw: try FfiHybridIdentity.fromSeedB64url(seedB64url: seedB64url, cfg: config.raw)) } catch { throw mapFfiError(error) }
     }
 
+    /// Imports pre-existing raw 32-byte Ed25519 and ML-DSA-65 private key seeds directly
+    /// without HKDF derivation, preserving legacy public keys and fingerprints byte-for-byte.
+    public static func fromKeySeeds(edSeed: Data, mldsaSeed: Data) throws -> HybridIdentity {
+        do { return HybridIdentity(raw: try FfiHybridIdentity.fromKeySeeds(edSeed: edSeed, mldsaSeed: mldsaSeed)) } catch { throw mapFfiError(error) }
+    }
+
+    /// Imports pre-existing base64url-encoded 32-byte Ed25519 and ML-DSA-65 private key seeds.
+    public static func fromKeySeedsBase64Url(edSeedBase64Url: String, mldsaSeedBase64Url: String) throws -> HybridIdentity {
+        do {
+            return HybridIdentity(raw: try FfiHybridIdentity.fromKeySeedsB64url(
+                edSeedB64url: edSeedBase64Url,
+                mldsaSeedB64url: mldsaSeedBase64Url
+            ))
+        } catch {
+            throw mapFfiError(error)
+        }
+    }
+
     public func edPub() throws -> Data {
         do { return try raw.edPub() } catch { throw mapFfiError(error) }
     }

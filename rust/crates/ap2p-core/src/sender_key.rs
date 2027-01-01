@@ -13,8 +13,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::config::NamespaceConfig;
 use crate::derivations::{hkdf_sha256_32, is_valid_peer_id};
 use crate::envelope::{
-    aes256gcm_open, aes256gcm_seal, data_aad, JsonEnvelope, ENVELOPE_VERSION, MIN_BINARY_FRAME_LEN,
-    PREFIX_BINARY_DC,
+    aes256gcm_open, aes256gcm_seal, data_aad, direct_data_aad, JsonEnvelope, ENVELOPE_VERSION,
+    MIN_BINARY_FRAME_LEN, PREFIX_BINARY_DC, PREFIX_BINARY_DIRECT,
 };
 use crate::error::CoreError;
 use crate::identity::SkeyIdentitySig;
@@ -67,6 +67,25 @@ fn skey_wrap_aad(
     aad
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dskey_wrap_aad(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    epoch: &[u8; 4],
+    gen: u64,
+    counter: u32,
+    spk: &[u8; 32],
+) -> Vec<u8> {
+    let mut aad = format!("{}|dskey/v1|{room_id}|{from}|{to}", cfg.namespace()).into_bytes();
+    aad.extend_from_slice(epoch);
+    aad.extend_from_slice(&gen.to_be_bytes());
+    aad.extend_from_slice(&counter.to_be_bytes());
+    aad.extend_from_slice(spk);
+    aad
+}
+
 fn data_sig_digest(
     cfg: &NamespaceConfig,
     room_id: &str,
@@ -79,6 +98,25 @@ fn data_sig_digest(
         b"room/data-sig/v1",
         room_id.as_bytes(),
         from.as_bytes(),
+        iv,
+        inner_bytes,
+    ])
+}
+
+fn direct_data_sig_digest(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    iv: &[u8; 12],
+    inner_bytes: &[u8],
+) -> [u8; 32] {
+    transcript_hash(&[
+        cfg.namespace().as_bytes(),
+        b"room/ddata-sig/v1",
+        room_id.as_bytes(),
+        from.as_bytes(),
+        to.as_bytes(),
         iv,
         inner_bytes,
     ])
@@ -359,6 +397,71 @@ impl OutboundSenderKey {
         self.wrap_for_peer_with_seed(cfg, room_id, from, to, their_rk, &encap_seed, &wrap_iv)
     }
 
+    /// Encapsulates a dedicated pairwise direct Sender Key (`kind: "dskey"`) to one peer's `hello.rk`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_direct_for_peer_with_seed(
+        &self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        their_rk: &[u8; XWING_PUB_LEN],
+        encap_seed: &[u8; 64],
+        wrap_iv: &[u8; 12],
+    ) -> Result<SkeyMessage, CoreError> {
+        if !is_valid_peer_id(from) || !is_valid_peer_id(to) {
+            return Err(CoreError::InvalidPeerId);
+        }
+        let (kem_ct, kem_ss) = xwing_encaps_from_seed(their_rk, encap_seed)
+            .ok_or(CoreError::CryptoFailure("invalid peer X-Wing key"))?;
+        let wrap_key = hkdf_sha256_32(
+            &kem_ss[..],
+            cfg.namespace().as_bytes(),
+            b"room/dskey-wrap/v1",
+        );
+        let aad = dskey_wrap_aad(
+            cfg,
+            room_id,
+            from,
+            to,
+            &self.epoch,
+            self.gen,
+            self.counter,
+            &self.spk,
+        );
+        let ct = aes256gcm_seal(&wrap_key, wrap_iv, &aad, &self.ck);
+        let mut wrapped = Vec::with_capacity(12 + ct.len());
+        wrapped.extend_from_slice(wrap_iv);
+        wrapped.extend_from_slice(&ct);
+        Ok(SkeyMessage {
+            kind: "dskey".to_string(),
+            epoch: STANDARD.encode(self.epoch),
+            gen: self.gen,
+            counter: self.counter,
+            spk: URL_SAFE_NO_PAD.encode(self.spk),
+            kem_ct: STANDARD.encode(kem_ct),
+            wrapped_ck: STANDARD.encode(wrapped),
+            id_sig: None,
+            purge_prior: false,
+        })
+    }
+
+    pub fn wrap_direct_for_peer(
+        &self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        their_rk: &[u8; XWING_PUB_LEN],
+        rng: &mut dyn EntropySource,
+    ) -> Result<SkeyMessage, CoreError> {
+        let mut encap_seed = Zeroizing::new([0u8; 64]);
+        rng.fill_bytes(&mut encap_seed[..]);
+        let mut wrap_iv = [0u8; 12];
+        rng.fill_bytes(&mut wrap_iv);
+        self.wrap_direct_for_peer_with_seed(cfg, room_id, from, to, their_rk, &encap_seed, &wrap_iv)
+    }
+
     fn take_message_key(&mut self) -> Result<([u8; 12], Zeroizing<[u8; 32]>), CoreError> {
         if self.counter >= u32::MAX - 1 {
             return Err(CoreError::CounterOverflow);
@@ -424,6 +527,61 @@ impl OutboundSenderKey {
         out.extend_from_slice(&ct);
         Ok(out)
     }
+
+    /// Signs and seals a pairwise direct JSON frame bound strictly to `(from, to)`.
+    pub fn seal_direct_json(
+        &mut self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        inner_json: &str,
+    ) -> Result<JsonEnvelope, CoreError> {
+        let (iv, mk) = self.take_message_key()?;
+        let inner_bytes = inner_json.as_bytes();
+        let digest = direct_data_sig_digest(cfg, room_id, from, to, &iv, inner_bytes);
+        let sig = ed25519_sign(&self.ssk, &digest);
+        let mut signed = Zeroizing::new(Vec::with_capacity(ED25519_SIG_LEN + inner_bytes.len()));
+        signed.extend_from_slice(&sig);
+        signed.extend_from_slice(inner_bytes);
+        let padded = Zeroizing::new(pad(&signed));
+        let aad = direct_data_aad(cfg, room_id, from, to);
+        let ct = aes256gcm_seal(&mk, &iv, &aad, &padded);
+        Ok(JsonEnvelope {
+            v: ENVELOPE_VERSION,
+            cn: None,
+            iv: STANDARD.encode(iv),
+            ct: STANDARD.encode(ct),
+        })
+    }
+
+    /// Signs and seals a pairwise direct binary frame (`0x03 || iv || ct||tag`) bound strictly to `(from, to)`.
+    pub fn seal_direct_binary(
+        &mut self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        if payload.len() > MAX_BINARY_DC_PAYLOAD {
+            return Err(CoreError::PayloadTooLarge);
+        }
+        let (iv, mk) = self.take_message_key()?;
+        let digest = direct_data_sig_digest(cfg, room_id, from, to, &iv, payload);
+        let sig = ed25519_sign(&self.ssk, &digest);
+        let mut signed = Zeroizing::new(Vec::with_capacity(ED25519_SIG_LEN + payload.len()));
+        signed.extend_from_slice(&sig);
+        signed.extend_from_slice(payload);
+        let padded = Zeroizing::new(pad(&signed));
+        let aad = direct_data_aad(cfg, room_id, from, to);
+        let ct = aes256gcm_seal(&mk, &iv, &aad, &padded);
+        let mut out = Vec::with_capacity(1 + 12 + ct.len());
+        out.push(PREFIX_BINARY_DIRECT);
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
 }
 
 impl fmt::Debug for OutboundSenderKey {
@@ -464,6 +622,48 @@ pub fn unwrap_skey(
         b"room/skey-wrap/v1",
     );
     let aad = skey_wrap_aad(cfg, room_id, from, to, &epoch, msg.gen, msg.counter, &spk);
+    let ck_vec = aes256gcm_open(&wrap_key, &wrap_iv, &aad, &wrapped[12..])?;
+    let mut ck = Zeroizing::new([0u8; 32]);
+    if ck_vec.len() != 32 {
+        return None;
+    }
+    ck.copy_from_slice(&ck_vec);
+    Some(InboundSenderKey::new_with_gen(
+        epoch,
+        msg.gen,
+        msg.counter,
+        *ck,
+        spk,
+    ))
+}
+
+/// Unwraps a received pairwise direct `dskey` control message using our ephemeral X-Wing keypair.
+pub fn unwrap_direct_skey(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    our_kem: &EphemeralRoomKem,
+    msg: &SkeyMessage,
+) -> Option<InboundSenderKey> {
+    if msg.kind != "dskey" || msg.gen == 0 || !is_valid_peer_id(from) || !is_valid_peer_id(to) {
+        return None;
+    }
+    let epoch: [u8; 4] = STANDARD.decode(&msg.epoch).ok()?.try_into().ok()?;
+    let spk: [u8; ED25519_PUB_LEN] = URL_SAFE_NO_PAD.decode(&msg.spk).ok()?.try_into().ok()?;
+    let kem_ct: [u8; XWING_CT_LEN] = STANDARD.decode(&msg.kem_ct).ok()?.try_into().ok()?;
+    let wrapped = STANDARD.decode(&msg.wrapped_ck).ok()?;
+    if wrapped.len() != 12 + 32 + 16 {
+        return None;
+    }
+    let wrap_iv: [u8; 12] = wrapped[..12].try_into().ok()?;
+    let kem_ss = our_kem.decaps(&kem_ct)?;
+    let wrap_key = hkdf_sha256_32(
+        &kem_ss[..],
+        cfg.namespace().as_bytes(),
+        b"room/dskey-wrap/v1",
+    );
+    let aad = dskey_wrap_aad(cfg, room_id, from, to, &epoch, msg.gen, msg.counter, &spk);
     let ck_vec = aes256gcm_open(&wrap_key, &wrap_iv, &aad, &wrapped[12..])?;
     let mut ck = Zeroizing::new([0u8; 32]);
     if ck_vec.len() != 32 {
@@ -708,5 +908,118 @@ impl InboundSenderKey {
         }
         let iv: [u8; 12] = frame[1..13].try_into().ok()?;
         self.open_with_ratchet(cfg, room_id, from, &iv, &frame[13..])
+    }
+
+    fn open_direct_with_ratchet(
+        &mut self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        iv: &[u8; 12],
+        ct: &[u8],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let (epoch, counter64) = split_iv(iv);
+        if epoch != self.epoch {
+            return None;
+        }
+        let counter = u32::try_from(counter64).ok()?;
+        let aad = direct_data_aad(cfg, room_id, from, to);
+
+        if let Some(mk) = self.skipped_mks.get(&counter) {
+            let padded = aes256gcm_open(mk, iv, &aad, ct)?;
+            let unpadded = Zeroizing::new(unpad(&padded)?);
+            if unpadded.len() < ED25519_SIG_LEN {
+                return None;
+            }
+            let sig: [u8; ED25519_SIG_LEN] = unpadded[..ED25519_SIG_LEN].try_into().ok()?;
+            let inner = &unpadded[ED25519_SIG_LEN..];
+            let digest = direct_data_sig_digest(cfg, room_id, from, to, iv, inner);
+            if !ed25519_verify(&self.spk, &digest, &sig) {
+                return None;
+            }
+            let mut removed = self.skipped_mks.remove(&counter);
+            if let Some(ref mut k) = removed {
+                k.zeroize();
+            }
+            return Some(Zeroizing::new(inner.to_vec()));
+        }
+
+        if counter < self.next_counter {
+            return None;
+        }
+        let gap = counter - self.next_counter;
+        if gap > SENDER_KEY_MAX_SKIP {
+            return None;
+        }
+        let mut temp_ck = Zeroizing::new(*self.ck);
+        let mut new_skipped: Vec<(u32, Zeroizing<[u8; 32]>)> = Vec::new();
+        for idx in self.next_counter..counter {
+            let (mk, next_ck) = step_chain(&temp_ck);
+            temp_ck.copy_from_slice(&next_ck[..]);
+            if counter - idx <= SENDER_KEY_WINDOW as u32 {
+                new_skipped.push((idx, mk));
+            }
+        }
+        let (target_mk, after_ck) = step_chain(&temp_ck);
+        let padded = aes256gcm_open(&target_mk, iv, &aad, ct)?;
+        let unpadded = Zeroizing::new(unpad(&padded)?);
+        if unpadded.len() < ED25519_SIG_LEN {
+            return None;
+        }
+        let sig: [u8; ED25519_SIG_LEN] = unpadded[..ED25519_SIG_LEN].try_into().ok()?;
+        let inner = &unpadded[ED25519_SIG_LEN..];
+        let digest = direct_data_sig_digest(cfg, room_id, from, to, iv, inner);
+        if !ed25519_verify(&self.spk, &digest, &sig) {
+            return None;
+        }
+        self.ck.copy_from_slice(&after_ck[..]);
+        self.next_counter = counter.checked_add(1)?;
+        for (idx, mk) in new_skipped {
+            self.skipped_mks.insert(idx, mk);
+        }
+        while self.skipped_mks.len() > SENDER_KEY_WINDOW {
+            if let Some((&oldest, _)) = self.skipped_mks.iter().next() {
+                if let Some(mut k) = self.skipped_mks.remove(&oldest) {
+                    k.zeroize();
+                }
+            }
+        }
+        Some(Zeroizing::new(inner.to_vec()))
+    }
+
+    pub fn open_direct_json(
+        &mut self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        env: &JsonEnvelope,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if env.v != ENVELOPE_VERSION || !is_valid_peer_id(from) || !is_valid_peer_id(to) {
+            return None;
+        }
+        let iv: [u8; 12] = STANDARD.decode(&env.iv).ok()?.try_into().ok()?;
+        let ct = STANDARD.decode(&env.ct).ok()?;
+        self.open_direct_with_ratchet(cfg, room_id, from, to, &iv, &ct)
+    }
+
+    pub fn open_direct_binary(
+        &mut self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        frame: &[u8],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if frame.len() < MIN_BINARY_FRAME_LEN
+            || frame[0] != PREFIX_BINARY_DIRECT
+            || !is_valid_peer_id(from)
+            || !is_valid_peer_id(to)
+        {
+            return None;
+        }
+        let iv: [u8; 12] = frame[1..13].try_into().ok()?;
+        self.open_direct_with_ratchet(cfg, room_id, from, to, &iv, &frame[13..])
     }
 }

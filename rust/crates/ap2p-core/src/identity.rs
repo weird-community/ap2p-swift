@@ -95,6 +95,61 @@ pub fn fingerprint(
     }
 }
 
+/// Verified peer public keys (`Ed25519 + ML-DSA-65`), including root keys when delegated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPublicKeys {
+    pub ed_pub: String,
+    pub mldsa_pub: String,
+    pub root_ed_pub: Option<String>,
+    pub root_mldsa_pub: Option<String>,
+}
+
+impl Serialize for PeerPublicKeys {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = 2
+            + usize::from(self.root_ed_pub.is_some())
+            + usize::from(self.root_mldsa_pub.is_some());
+        let mut s = serializer.serialize_struct("PeerPublicKeys", len)?;
+        s.serialize_field("ed_pub", &self.ed_pub)?;
+        s.serialize_field("mldsa_pub", &self.mldsa_pub)?;
+        if let Some(ref re) = self.root_ed_pub {
+            s.serialize_field("root_ed_pub", re)?;
+        }
+        if let Some(ref rm) = self.root_mldsa_pub {
+            s.serialize_field("root_mldsa_pub", rm)?;
+        }
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerPublicKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        let o = v
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("expected object"))?;
+        let req_str = |k: &str| {
+            o.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| serde::de::Error::custom("missing string field"))
+        };
+        let opt_str = |k: &str| -> Result<Option<String>, D::Error> {
+            match o.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                _ => Err(serde::de::Error::custom("expected string field")),
+            }
+        };
+        Ok(Self {
+            ed_pub: req_str("ed_pub")?,
+            mldsa_pub: req_str("mldsa_pub")?,
+            root_ed_pub: opt_str("root_ed_pub")?,
+            root_mldsa_pub: opt_str("root_mldsa_pub")?,
+        })
+    }
+}
+
 /// Hybrid post-quantum identity (`Ed25519 + ML-DSA-65`, FIPS 204), optionally
 /// authorized by a single-hop `DelegationCert` from a root identity.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -148,6 +203,58 @@ impl HybridIdentity {
             .try_into()
             .map_err(|_| CoreError::InvalidKeyMaterial)?;
         Ok(Self::from_seed(&seed, cfg))
+    }
+
+    /// Imports pre-existing raw `Ed25519` and `ML-DSA-65` 32-byte private key seeds directly
+    /// without HKDF derivation, preserving legacy public keys and fingerprints byte-for-byte.
+    ///
+    /// Note: imported keys are identical across namespaces and therefore linkable if reused
+    /// across multiple `NamespaceConfig` values. Rejects all-zero seeds.
+    pub fn from_key_seeds(
+        ed_seed: &[u8; 32],
+        mldsa_seed: &[u8; 32],
+    ) -> Result<Self, CoreError> {
+        if ed_seed.iter().all(|&b| b == 0) || mldsa_seed.iter().all(|&b| b == 0) {
+            return Err(CoreError::InvalidKeyMaterial);
+        }
+        let ed_seed = Zeroizing::new(*ed_seed);
+        let mldsa_seed = Zeroizing::new(*mldsa_seed);
+        let ed_pub = ed25519_public(&ed_seed);
+        let mldsa_pub = mldsa65_public(&mldsa_seed);
+        Ok(Self {
+            ed_seed: *ed_seed,
+            mldsa_seed: *mldsa_seed,
+            ed_pub,
+            mldsa_pub,
+            delegation: None,
+            delegation_namespace: None,
+        })
+    }
+
+    /// Imports pre-existing `Ed25519` and `ML-DSA-65` 32-byte private key seeds from base64url.
+    pub fn from_key_seeds_b64url(
+        ed_seed_b64url: &str,
+        mldsa_seed_b64url: &str,
+    ) -> Result<Self, CoreError> {
+        let ed_bytes = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(ed_seed_b64url)
+                .map_err(|_| CoreError::InvalidKeyMaterial)?,
+        );
+        let ml_bytes = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(mldsa_seed_b64url)
+                .map_err(|_| CoreError::InvalidKeyMaterial)?,
+        );
+        let ed_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(ed_bytes.as_slice())
+                .map_err(|_| CoreError::InvalidKeyMaterial)?,
+        );
+        let mldsa_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(ml_bytes.as_slice())
+                .map_err(|_| CoreError::InvalidKeyMaterial)?,
+        );
+        Self::from_key_seeds(&ed_seed, &mldsa_seed)
     }
 
     pub fn generate(rng: &mut dyn EntropySource, cfg: &NamespaceConfig) -> Self {
@@ -546,6 +653,49 @@ impl HybridIdentity {
         self.sign_skey_deterministic(cfg, room_id, peer_id, epoch, gen, counter, spk, &sign_seed)
     }
 
+    /// Dual-signs a pairwise direct Sender Key epoch `(epoch, gen, counter, spk)` bound to `to`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_dskey_deterministic(
+        &self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        epoch: &[u8; 4],
+        gen: u64,
+        counter: u32,
+        spk: &[u8; ED25519_PUB_LEN],
+        mldsa_sign_seed: &[u8; 32],
+    ) -> Result<SkeyIdentitySig, CoreError> {
+        let msg = dskey_identity_binding_msg(cfg, room_id, from, to, epoch, gen, counter, spk);
+        let ed_sig = ed25519_sign(&self.ed_seed, &msg);
+        let mldsa_sig = mldsa65_sign_with_seed(&self.mldsa_seed, mldsa_sign_seed, &msg)?;
+        Ok(SkeyIdentitySig {
+            ed_sig: STANDARD.encode(ed_sig),
+            mldsa_sig: STANDARD.encode(mldsa_sig),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_dskey(
+        &self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        epoch: &[u8; 4],
+        gen: u64,
+        counter: u32,
+        spk: &[u8; ED25519_PUB_LEN],
+        rng: &mut dyn EntropySource,
+    ) -> Result<SkeyIdentitySig, CoreError> {
+        let mut sign_seed = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut sign_seed[..]);
+        self.sign_dskey_deterministic(
+            cfg, room_id, from, to, epoch, gen, counter, spk, &sign_seed,
+        )
+    }
+
     /// Dual-signs a `Sessions` public bundle (`kx || xw || mk`).
     pub fn sign_bundle_deterministic(
         &self,
@@ -633,6 +783,30 @@ pub fn skey_identity_binding_msg(
         b"skey-id/v1",
         room_id.as_bytes(),
         peer_id.as_bytes(),
+        epoch,
+        &gen.to_be_bytes(),
+        &counter.to_be_bytes(),
+        spk,
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dskey_identity_binding_msg(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    epoch: &[u8; 4],
+    gen: u64,
+    counter: u32,
+    spk: &[u8; ED25519_PUB_LEN],
+) -> [u8; 32] {
+    transcript_hash(&[
+        cfg.namespace().as_bytes(),
+        b"dskey-id/v1",
+        room_id.as_bytes(),
+        from.as_bytes(),
+        to.as_bytes(),
         epoch,
         &gen.to_be_bytes(),
         &counter.to_be_bytes(),
@@ -962,6 +1136,31 @@ pub fn verify_skey_identity_sig(
         return false;
     };
     let msg = skey_identity_binding_msg(cfg, room_id, peer_id, epoch, gen, counter, spk);
+    ed25519_verify(ed_pub, &msg, &ed_sig) && mldsa65_verify(mldsa_pub, &msg, &mldsa_sig)
+}
+
+/// Verifies both `Ed25519` and `ML-DSA-65` signatures binding a pairwise direct Sender Key epoch.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_dskey_identity_sig(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    epoch: &[u8; 4],
+    gen: u64,
+    counter: u32,
+    spk: &[u8; ED25519_PUB_LEN],
+    ed_pub: &[u8; ED25519_PUB_LEN],
+    mldsa_pub: &[u8; MLDSA65_PUB_LEN],
+    sig: &SkeyIdentitySig,
+) -> bool {
+    let Some(ed_sig): Option<[u8; ED25519_SIG_LEN]> = decode_sig_flexible(&sig.ed_sig) else {
+        return false;
+    };
+    let Some(mldsa_sig): Option<[u8; MLDSA65_SIG_LEN]> = decode_sig_flexible(&sig.mldsa_sig) else {
+        return false;
+    };
+    let msg = dskey_identity_binding_msg(cfg, room_id, from, to, epoch, gen, counter, spk);
     ed25519_verify(ed_pub, &msg, &ed_sig) && mldsa65_verify(mldsa_pub, &msg, &mldsa_sig)
 }
 

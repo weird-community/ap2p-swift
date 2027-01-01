@@ -16,12 +16,13 @@ use crate::config::{
 use crate::derivations::{
     derive_pubsub_topic, derive_room_id, derive_sig_key, is_valid_peer_id, RoomSecret,
 };
-use crate::envelope::{open_control, seal_control, JsonEnvelope};
+use crate::envelope::{open_control, seal_control, JsonEnvelope, PREFIX_BINARY_DIRECT};
 use crate::error::CoreError;
 use crate::identity::{
-    delegation_cert_hash, verify_delegation_cert, verify_identity_assertion_at,
-    verify_revocation_tombstone, verify_skey_identity_sig, Fingerprint, HybridIdentity,
-    IdentityAssertion, PeerDelegationInfo, RevocationStore, RevocationTombstone, CAP_ROOM,
+    delegation_cert_hash, verify_delegation_cert, verify_dskey_identity_sig,
+    verify_identity_assertion_at, verify_revocation_tombstone, verify_skey_identity_sig,
+    Fingerprint, HybridIdentity, IdentityAssertion, PeerDelegationInfo, PeerPublicKeys,
+    RevocationStore, RevocationTombstone, CAP_ROOM,
 };
 use crate::ip_privacy::{allows_direct_in_mesh, sanitize_and_validate_sdp, scrub_ice_candidate};
 use crate::json_guard::check_json_depth;
@@ -33,8 +34,8 @@ use crate::media::{
 use crate::pq::{EntropySource, ED25519_PUB_LEN, MLDSA65_PUB_LEN, XWING_PUB_LEN};
 use crate::replay::{ReplayWindow, Sealer};
 use crate::sender_key::{
-    unwrap_skey, EphemeralRoomKem, InboundSenderKey, OutboundSenderKey, SkeyMessage,
-    MAX_BINARY_DC_PAYLOAD,
+    unwrap_direct_skey, unwrap_skey, EphemeralRoomKem, InboundSenderKey, OutboundSenderKey,
+    SkeyMessage, MAX_BINARY_DC_PAYLOAD,
 };
 
 const RESTART_LADDER_MS: [u64; 3] = [2_000, 5_000, 8_000];
@@ -311,6 +312,8 @@ struct DepartedPeerFloor {
     control_replay: ReplayWindow,
     last_skey_gen: u64,
     retired_skey_epochs: VecDeque<[u8; 4]>,
+    last_dskey_gen: u64,
+    retired_dskey_epochs: VecDeque<[u8; 4]>,
     prior_identity: Option<Fingerprint>,
 }
 
@@ -323,15 +326,24 @@ struct PeerState {
     delegation: Option<PeerDelegationInfo>,
     delegation_cert_hash: Option<[u8; 32]>,
     identity_keys: Option<([u8; ED25519_PUB_LEN], [u8; MLDSA65_PUB_LEN])>,
+    peer_public_keys: Option<PeerPublicKeys>,
     control_replay: ReplayWindow,
     inbound_skey: Option<InboundSenderKey>,
     min_skey_gen: u64,
     retired_skey_epochs: VecDeque<[u8; 4]>,
+    outbound_dskey: Option<OutboundSenderKey>,
+    dskey_sent_epoch: Option<[u8; 4]>,
+    inbound_dskey: Option<InboundSenderKey>,
+    min_dskey_gen: u64,
+    retired_dskey_epochs: VecDeque<[u8; 4]>,
     pending_inbound: VecDeque<PendingInboundData>,
     pending_inbound_bytes: usize,
+    pending_direct_inbound: VecDeque<PendingInboundData>,
+    pending_direct_inbound_bytes: usize,
     skey_sent_epoch: Option<[u8; 4]>,
     pending_media_purge: bool,
     reassembler: ChunkReassembler,
+    direct_reassembler: ChunkReassembler,
     dc_open: bool,
     dc_created_relay_only: Option<bool>,
     trusted_direct: bool,
@@ -341,14 +353,15 @@ struct PeerState {
 }
 
 enum QueuedOutbound {
-    Json(String),
-    Binary(Vec<u8>),
+    Json { json: String, target: Option<String> },
+    Binary { data: Vec<u8>, target: Option<String> },
 }
 
 struct PrechunkedItem {
     id: String,
     json: String,
     targets: Vec<String>,
+    direct_to: Option<String>,
 }
 
 /// Sans-I/O room engine enforcing white-label E2E v1, PQ Sender Keys, `IpPrivacy`,
@@ -371,11 +384,13 @@ pub struct RoomEngine {
     ephemeral_kem: EphemeralRoomKem,
     control_sealer: Sealer,
     next_skey_gen: u64,
+    next_dskey_gen: u64,
     outbound_skey: OutboundSenderKey,
     peers: BTreeMap<String, PeerState>,
     departed_peers: BTreeMap<String, DepartedPeerFloor>,
     departed_order: VecDeque<String>,
     unverified_order: VecDeque<String>,
+    pending_eviction_cmds: Vec<RoomCommand>,
     pending_outbound: VecDeque<QueuedOutbound>,
     pending_shaped_outbound: VecDeque<QueuedOutbound>,
     pending_shaped_bytes: usize,
@@ -467,11 +482,13 @@ impl RoomEngine {
             ephemeral_kem,
             control_sealer,
             next_skey_gen: 1,
+            next_dskey_gen: 0,
             outbound_skey: OutboundSenderKey::generate_with_gen(1, now_ms, rng),
             peers: BTreeMap::new(),
             departed_peers: BTreeMap::new(),
             departed_order: VecDeque::new(),
             unverified_order: VecDeque::new(),
+            pending_eviction_cmds: Vec::new(),
             pending_outbound: VecDeque::new(),
             pending_shaped_outbound: VecDeque::new(),
             pending_shaped_bytes: 0,
@@ -518,6 +535,31 @@ impl RoomEngine {
 
     pub fn peer_delegation(&self, peer_id: &str) -> Option<&PeerDelegationInfo> {
         self.peers.get(peer_id).and_then(|p| p.delegation.as_ref())
+    }
+
+    pub fn peer_public_keys(&self, peer_id: &str) -> Option<&PeerPublicKeys> {
+        self.peers
+            .get(peer_id)
+            .filter(|p| p.verified)
+            .and_then(|p| p.peer_public_keys.as_ref())
+    }
+
+    /// Returns the active transport for a verified peer: `"direct_rtc"`, `"relayed_rtc"`,
+    /// or `"signaling"`; `None` when the peer is not verified in the room.
+    pub fn peer_transport(&self, peer_id: &str) -> Option<&'static str> {
+        let peer = self.peers.get(peer_id)?;
+        if !peer.verified {
+            return None;
+        }
+        if peer.dc_open {
+            if peer.dc_created_relay_only == Some(false) {
+                Some("direct_rtc")
+            } else {
+                Some("relayed_rtc")
+            }
+        } else {
+            Some("signaling")
+        }
     }
 
     pub fn revocations_json(&self) -> String {
@@ -689,7 +731,13 @@ impl RoomEngine {
         let inner = json!({ "kind": "revoke", "tombstone": tombstone }).to_string();
         self.apply_revocation(tombstone, false, now_ms, rng, &mut cmds)?;
         if self.limits.cover_traffic.enabled && self.limits.cover_traffic.shape_real_traffic {
-            self.enqueue_shaped(QueuedOutbound::Json(inner), &mut cmds);
+            self.enqueue_shaped(
+                QueuedOutbound::Json {
+                    json: inner,
+                    target: None,
+                },
+                &mut cmds,
+            );
         } else {
             self.flush_data_json(&inner, now_ms, rng, &mut cmds);
         }
@@ -1024,6 +1072,19 @@ impl RoomEngine {
                 retired_skey_epochs.push_back(ep);
             }
         }
+        let (last_dskey_gen, mut retired_dskey_epochs) = match peer.inbound_dskey {
+            Some(ref dsk) => (
+                dsk.gen().max(peer.min_dskey_gen),
+                dsk.retired_epochs().clone(),
+            ),
+            None => (peer.min_dskey_gen, peer.retired_dskey_epochs),
+        };
+        if let Some(ref dsk) = peer.inbound_dskey {
+            let ep = dsk.epoch();
+            if !retired_dskey_epochs.contains(&ep) {
+                retired_dskey_epochs.push_back(ep);
+            }
+        }
         if !self.departed_peers.contains_key(&id) {
             if self.departed_order.len() >= MAX_DEPARTED_PEERS {
                 if let Some(oldest) = self.departed_order.pop_front() {
@@ -1038,6 +1099,8 @@ impl RoomEngine {
                 control_replay: peer.control_replay,
                 last_skey_gen,
                 retired_skey_epochs,
+                last_dskey_gen,
+                retired_dskey_epochs,
                 prior_identity,
             },
         );
@@ -1085,6 +1148,309 @@ impl RoomEngine {
             p.skey_sent_epoch = Some(self.outbound_skey.epoch());
         }
         Some(cmd)
+    }
+
+    fn ensure_dskey_for_peer(
+        &mut self,
+        to: &str,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> Result<(), CoreError> {
+        let needs_init_or_rotate = {
+            let Some(p) = self.peers.get(to) else {
+                return Err(CoreError::PeerNotVerified);
+            };
+            if !p.verified || p.rk.is_none() {
+                return Err(CoreError::PeerNotVerified);
+            }
+            match p.outbound_dskey.as_ref() {
+                None => true,
+                Some(dsk) => dsk.needs_rotation(
+                    now_ms,
+                    self.limits.skey_rotate_frames,
+                    self.limits.skey_rotate_age_ms,
+                ),
+            }
+        };
+        let next_gen = if needs_init_or_rotate {
+            self.next_dskey_gen = self.next_dskey_gen.saturating_add(1);
+            Some(self.next_dskey_gen)
+        } else {
+            None
+        };
+        let (rk, epoch, gen, counter, spk, msg_no_sig) = {
+            let p = self.peers.get_mut(to).ok_or(CoreError::PeerNotVerified)?;
+            if let Some(g) = next_gen {
+                p.outbound_dskey = Some(OutboundSenderKey::generate_with_gen(g, now_ms, rng));
+                p.dskey_sent_epoch = None;
+            }
+            let dsk = p.outbound_dskey.as_ref().ok_or(CoreError::PeerNotVerified)?;
+            if p.dskey_sent_epoch == Some(dsk.epoch()) {
+                return Ok(());
+            }
+            let rk = p.rk.ok_or(CoreError::PeerNotVerified)?;
+            let msg = dsk.wrap_direct_for_peer(
+                &self.cfg,
+                &self.room_id,
+                &self.self_peer_id,
+                to,
+                &rk,
+                rng,
+            )?;
+            (rk, dsk.epoch(), dsk.gen(), dsk.counter(), *dsk.spk(), msg)
+        };
+        let _ = rk;
+        let mut msg = msg_no_sig;
+        if let Some(ref id) = self.identity {
+            let sig = id.sign_dskey(
+                &self.cfg,
+                &self.room_id,
+                &self.self_peer_id,
+                to,
+                &epoch,
+                gen,
+                counter,
+                &spk,
+                rng,
+            )?;
+            msg.id_sig = Some(sig);
+        }
+        let json = serde_json::to_string(&msg)
+            .map_err(|_| CoreError::CryptoFailure("failed to serialize dskey"))?;
+        if let Some(cmd) = self.seal_control_to(to, &json) {
+            cmds.push(cmd);
+            if let Some(p) = self.peers.get_mut(to) {
+                p.dskey_sent_epoch = Some(epoch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains any deferred engine commands queued during failed unicast calls (e.g., delegation
+    /// eviction and Sender Key rotation commands).
+    pub fn drain_pending_commands(&mut self) -> Vec<RoomCommand> {
+        std::mem::take(&mut self.pending_eviction_cmds)
+    }
+
+    /// Sends a unicast E2E JSON payload strictly to verified peer `to` using a dedicated
+    /// pairwise post-quantum Sender Key (`dskey`), leaving other room members' Sender Keys untouched.
+    pub fn send_json_to(
+        &mut self,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        to: &str,
+        payload: Value,
+    ) -> Result<Vec<RoomCommand>, CoreError> {
+        if !self.self_delegation_usable(now_ms) {
+            self.clear_outbound_queues();
+            return Err(CoreError::InvalidInput(
+                "local delegated identity expired or revoked",
+            ));
+        }
+        if !is_valid_peer_id(to) || to == self.self_peer_id {
+            return Err(CoreError::InvalidPeerId);
+        }
+        if self.peer_delegation_invalid(to, now_ms) {
+            let mut ev = Vec::new();
+            self.evict_invalid_delegated_peers(now_ms, rng, &mut ev);
+            self.pending_eviction_cmds.extend(ev);
+            return Err(CoreError::PeerNotVerified);
+        }
+        if !self
+            .peers
+            .get(to)
+            .is_some_and(|p| p.verified && p.rk.is_some())
+        {
+            return Err(CoreError::PeerNotVerified);
+        }
+        let mut cmds = self.drain_pending_commands();
+        let inner = json!({ "kind": "msg", "payload": payload }).to_string();
+        if self.limits.cover_traffic.enabled && self.limits.cover_traffic.shape_real_traffic {
+            self.enqueue_shaped(
+                QueuedOutbound::Json {
+                    json: inner,
+                    target: Some(to.to_string()),
+                },
+                &mut cmds,
+            );
+            return Ok(cmds);
+        }
+        self.flush_direct_json(to, &inner, now_ms, rng, &mut cmds)?;
+        Ok(cmds)
+    }
+
+    /// Sends a unicast E2E binary payload strictly to verified peer `to` using a dedicated
+    /// pairwise post-quantum Sender Key (`dskey` / `0x03`).
+    pub fn send_binary_to(
+        &mut self,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        to: &str,
+        data: &[u8],
+    ) -> Result<Vec<RoomCommand>, CoreError> {
+        if !self.self_delegation_usable(now_ms) {
+            self.clear_outbound_queues();
+            return Err(CoreError::InvalidInput(
+                "local delegated identity expired or revoked",
+            ));
+        }
+        if !is_valid_peer_id(to) || to == self.self_peer_id {
+            return Err(CoreError::InvalidPeerId);
+        }
+        if self.peer_delegation_invalid(to, now_ms) {
+            let mut ev = Vec::new();
+            self.evict_invalid_delegated_peers(now_ms, rng, &mut ev);
+            self.pending_eviction_cmds.extend(ev);
+            return Err(CoreError::PeerNotVerified);
+        }
+        if !self
+            .peers
+            .get(to)
+            .is_some_and(|p| p.verified && p.rk.is_some())
+        {
+            return Err(CoreError::PeerNotVerified);
+        }
+        let mut cmds = self.drain_pending_commands();
+        if self.limits.cover_traffic.enabled && self.limits.cover_traffic.shape_real_traffic {
+            self.enqueue_shaped(
+                QueuedOutbound::Binary {
+                    data: data.to_vec(),
+                    target: Some(to.to_string()),
+                },
+                &mut cmds,
+            );
+            return Ok(cmds);
+        }
+        self.flush_direct_binary(to, data, now_ms, rng, &mut cmds)?;
+        Ok(cmds)
+    }
+
+    fn flush_direct_json(
+        &mut self,
+        to: &str,
+        inner_json: &str,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> Result<(), CoreError> {
+        self.ensure_dskey_for_peer(to, now_ms, rng, cmds)?;
+        let dc_open = self.peers.get(to).ok_or(CoreError::PeerNotVerified)?.dc_open;
+        let max_slice = if dc_open {
+            dc_slice_size()
+        } else {
+            relay_slice_size(self.limits.max_frame_bytes)
+        };
+        let frames: Vec<String> = if inner_json.len() <= max_slice {
+            vec![inner_json.to_string()]
+        } else {
+            split_into_chunks(ChunkEncoding::Json, inner_json.as_bytes(), max_slice)
+                .into_iter()
+                .filter_map(|c| serde_json::to_string(&c).ok())
+                .collect()
+        };
+        let cfg = self.cfg.clone();
+        let room_id = self.room_id.clone();
+        let from = self.self_peer_id.clone();
+        for f in frames {
+            // Rotate mid-loop if a large chunked transfer nears counter or frame thresholds.
+            self.ensure_dskey_for_peer(to, now_ms, rng, cmds)?;
+            let peer = self.peers.get_mut(to).ok_or(CoreError::PeerNotVerified)?;
+            let dsk = peer
+                .outbound_dskey
+                .as_mut()
+                .ok_or(CoreError::PeerNotVerified)?;
+            if let Ok(env) = dsk.seal_direct_json(&cfg, &room_id, &from, to, &f) {
+                let wire = env.to_json_string();
+                if dc_open {
+                    cmds.push(RoomCommand::SendDcText {
+                        to: to.to_string(),
+                        text: wire,
+                    });
+                } else {
+                    cmds.push(RoomCommand::SendWsSignal {
+                        to: to.to_string(),
+                        payload: wire,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_direct_binary(
+        &mut self,
+        to: &str,
+        data: &[u8],
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> Result<(), CoreError> {
+        self.ensure_dskey_for_peer(to, now_ms, rng, cmds)?;
+        let dc_open = self.peers.get(to).ok_or(CoreError::PeerNotVerified)?.dc_open;
+        let cfg = self.cfg.clone();
+        let room_id = self.room_id.clone();
+        let from = self.self_peer_id.clone();
+        if dc_open && data.len() <= MAX_BINARY_DC_PAYLOAD {
+            let peer = self.peers.get_mut(to).ok_or(CoreError::PeerNotVerified)?;
+            let dsk = peer
+                .outbound_dskey
+                .as_mut()
+                .ok_or(CoreError::PeerNotVerified)?;
+            if let Ok(frame) = dsk.seal_direct_binary(&cfg, &room_id, &from, to, data) {
+                cmds.push(RoomCommand::SendDcBinary {
+                    to: to.to_string(),
+                    data: frame,
+                });
+            }
+            return Ok(());
+        }
+        let max_slice = if dc_open {
+            dc_slice_size()
+        } else {
+            relay_slice_size(self.limits.max_frame_bytes)
+        };
+        if !dc_open && data.len() <= max_slice {
+            let inner = json!({ "kind": "bin", "d": STANDARD.encode(data) }).to_string();
+            let peer = self.peers.get_mut(to).ok_or(CoreError::PeerNotVerified)?;
+            let dsk = peer
+                .outbound_dskey
+                .as_mut()
+                .ok_or(CoreError::PeerNotVerified)?;
+            if let Ok(env) = dsk.seal_direct_json(&cfg, &room_id, &from, to, &inner) {
+                cmds.push(RoomCommand::SendWsSignal {
+                    to: to.to_string(),
+                    payload: env.to_json_string(),
+                });
+            }
+            return Ok(());
+        }
+        let chunks = split_into_chunks(ChunkEncoding::Bin, data, max_slice);
+        for c in chunks {
+            self.ensure_dskey_for_peer(to, now_ms, rng, cmds)?;
+            if let Ok(cj) = serde_json::to_string(&c) {
+                let peer = self.peers.get_mut(to).ok_or(CoreError::PeerNotVerified)?;
+                let dsk = peer
+                    .outbound_dskey
+                    .as_mut()
+                    .ok_or(CoreError::PeerNotVerified)?;
+                if let Ok(env) = dsk.seal_direct_json(&cfg, &room_id, &from, to, &cj) {
+                    let wire = env.to_json_string();
+                    if dc_open {
+                        cmds.push(RoomCommand::SendDcText {
+                            to: to.to_string(),
+                            text: wire,
+                        });
+                    } else {
+                        cmds.push(RoomCommand::SendWsSignal {
+                            to: to.to_string(),
+                            payload: wire,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn rotate_skey(
@@ -1466,8 +1832,10 @@ impl RoomEngine {
         let recipients = self.ready_data_recipients();
         if recipients.is_empty() {
             if self.pending_outbound.len() < MAX_PENDING_OUTBOUND {
-                self.pending_outbound
-                    .push_back(QueuedOutbound::Json(inner_json.to_string()));
+                self.pending_outbound.push_back(QueuedOutbound::Json {
+                    json: inner_json.to_string(),
+                    target: None,
+                });
             }
             return;
         }
@@ -1593,8 +1961,10 @@ impl RoomEngine {
         let recipients = self.ready_data_recipients();
         if recipients.is_empty() {
             if self.pending_outbound.len() < MAX_PENDING_OUTBOUND {
-                self.pending_outbound
-                    .push_back(QueuedOutbound::Binary(data.to_vec()));
+                self.pending_outbound.push_back(QueuedOutbound::Binary {
+                    data: data.to_vec(),
+                    target: None,
+                });
             }
             return;
         }
@@ -1702,8 +2072,8 @@ impl RoomEngine {
 
     fn enqueue_shaped(&mut self, item: QueuedOutbound, cmds: &mut Vec<RoomCommand>) {
         let len = match item {
-            QueuedOutbound::Json(ref s) => s.len(),
-            QueuedOutbound::Binary(ref b) => b.len(),
+            QueuedOutbound::Json { ref json, .. } => json.len(),
+            QueuedOutbound::Binary { ref data, .. } => data.len(),
         };
         if self.pending_shaped_outbound.len() >= MAX_PENDING_OUTBOUND
             || self.pending_shaped_bytes.saturating_add(len) > self.limits.max_assembly_bytes
@@ -1737,6 +2107,41 @@ impl RoomEngine {
             return 0;
         }
         while let Some(chunk) = self.pending_shaped_chunks.pop_front() {
+            if let Some(ref direct_to) = chunk.direct_to {
+                if self.peer_delegation_invalid(direct_to, now_ms)
+                    || !self
+                        .peers
+                        .get(direct_to)
+                        .is_some_and(|p| p.verified && p.rk.is_some())
+                {
+                    let dropped_id = chunk.id;
+                    self.pending_shaped_chunks
+                        .retain(|other| other.id != dropped_id);
+                    cmds.push(RoomCommand::EmitAssemblyDropped {
+                        from: self.self_peer_id.clone(),
+                        id: dropped_id,
+                        reason: DropReason::Expired,
+                    });
+                    continue;
+                }
+                if let Some(sent) =
+                    self.seal_and_send_direct_json(direct_to, &chunk.json, now_ms, rng, cmds)
+                {
+                    let others: Vec<(String, bool)> = recipients
+                        .iter()
+                        .filter(|(id, _)| id != direct_to)
+                        .cloned()
+                        .collect();
+                    if !others.is_empty() {
+                        if let Some(bucket) = crate::padding::padded_length(64 + chunk.json.len()) {
+                            let chaff = build_chaff_inner_json(bucket);
+                            return sent.max(self.seal_and_fanout_json(&chaff, &others, cmds));
+                        }
+                    }
+                    return sent;
+                }
+                continue;
+            }
             let active: Vec<(String, bool)> = recipients
                 .iter()
                 .filter(|(id, _)| chunk.targets.iter().any(|t| t == id))
@@ -1757,11 +2162,11 @@ impl RoomEngine {
         }
         while let Some(item) = self.pending_shaped_outbound.pop_front() {
             let len = match item {
-                QueuedOutbound::Json(ref s) => s.len(),
-                QueuedOutbound::Binary(ref b) => b.len(),
+                QueuedOutbound::Json { ref json, .. } => json.len(),
+                QueuedOutbound::Binary { ref data, .. } => data.len(),
             };
             self.pending_shaped_bytes = self.pending_shaped_bytes.saturating_sub(len);
-            if let Some(sent) = self.emit_one_shaped_item(item, &recipients, cmds) {
+            if let Some(sent) = self.emit_one_shaped_item(item, &recipients, now_ms, rng, cmds) {
                 return sent;
             }
         }
@@ -1794,55 +2199,141 @@ impl RoomEngine {
             < self.limits.max_assembly_age_ms
     }
 
+    fn seal_and_send_direct_json(
+        &mut self,
+        to: &str,
+        inner_json: &str,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> Option<usize> {
+        self.ensure_dskey_for_peer(to, now_ms, rng, cmds).ok()?;
+        let dc_open = self.peers.get(to)?.dc_open;
+        let cfg = self.cfg.clone();
+        let room_id = self.room_id.clone();
+        let from = self.self_peer_id.clone();
+        let dsk = self.peers.get_mut(to)?.outbound_dskey.as_mut()?;
+        let env = dsk
+            .seal_direct_json(&cfg, &room_id, &from, to, inner_json)
+            .ok()?;
+        let wire = env.to_json_string();
+        let wire_len = wire.len();
+        if dc_open {
+            cmds.push(RoomCommand::SendDcText {
+                to: to.to_string(),
+                text: wire,
+            });
+            Some(wire_len)
+        } else {
+            cmds.push(RoomCommand::SendWsSignal {
+                to: to.to_string(),
+                payload: wire,
+            });
+            Some(wire_len.saturating_add(64))
+        }
+    }
+
     fn emit_one_shaped_item(
         &mut self,
         item: QueuedOutbound,
         recipients: &[(String, bool)],
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
         cmds: &mut Vec<RoomCommand>,
     ) -> Option<usize> {
-        let targets: Vec<String> = recipients.iter().map(|(id, _)| id.clone()).collect();
         let common_slice = relay_slice_size(self.limits.max_frame_bytes).min(dc_slice_size());
-        let any_relay = recipients.iter().any(|(_, dc)| !dc);
-        let est_wire_bytes = if any_relay { 16_500 } else { 16_436 };
-        match item {
-            QueuedOutbound::Json(inner_json) => {
-                if inner_json.len() > common_slice {
-                    let chunks = split_into_chunks(
-                        ChunkEncoding::Json,
-                        inner_json.as_bytes(),
-                        common_slice,
-                    );
-                    if !self.shaped_chunks_finishable(chunks.len(), est_wire_bytes, recipients.len())
-                    {
-                        let cid = chunks.first().map(|c| c.id.clone()).unwrap_or_default();
-                        cmds.push(RoomCommand::EmitAssemblyDropped {
-                            from: self.self_peer_id.clone(),
-                            id: cid,
-                            reason: DropReason::Expired,
-                        });
-                        return None;
-                    }
-                    for c in chunks.into_iter().rev() {
-                        if let Ok(cj) = serde_json::to_string(&c) {
-                            self.pending_shaped_chunks.push_front(PrechunkedItem {
-                                id: c.id,
-                                json: cj,
-                                targets: targets.clone(),
-                            });
+        let (target_opt, is_bin, payload_bytes) = match item {
+            QueuedOutbound::Json { json, target } => (target, false, json.into_bytes()),
+            QueuedOutbound::Binary { data, target } => (target, true, data),
+        };
+        if let Some(direct_to) = target_opt {
+            if self.peer_delegation_invalid(&direct_to, now_ms)
+                || !self
+                    .peers
+                    .get(&direct_to)
+                    .is_some_and(|p| p.verified && p.rk.is_some())
+            {
+                return None;
+            }
+            let dc_open = self.peers.get(&direct_to)?.dc_open;
+            let est_wire_bytes = if dc_open { 16_436 } else { 16_500 };
+            if payload_bytes.len() <= common_slice {
+                let inner_str = if is_bin {
+                    json!({ "kind": "bin", "d": STANDARD.encode(&payload_bytes) }).to_string()
+                } else {
+                    String::from_utf8(payload_bytes).ok()?
+                };
+                if let Some(sent) = self.seal_and_send_direct_json(
+                    &direct_to, &inner_str, now_ms, rng, cmds,
+                ) {
+                    let others: Vec<(String, bool)> = recipients
+                        .iter()
+                        .filter(|(id, _)| id != &direct_to)
+                        .cloned()
+                        .collect();
+                    if !others.is_empty() {
+                        if let Some(bucket) = crate::padding::padded_length(64 + inner_str.len()) {
+                            let chaff = build_chaff_inner_json(bucket);
+                            return Some(sent.max(self.seal_and_fanout_json(&chaff, &others, cmds)));
                         }
                     }
-                    let first = self.pending_shaped_chunks.pop_front()?;
-                    return Some(self.seal_and_fanout_json(&first.json, recipients, cmds));
+                    return Some(sent);
                 }
-                Some(self.seal_and_fanout_json(&inner_json, recipients, cmds))
+                return None;
             }
-            QueuedOutbound::Binary(data) => {
-                // Always emit shaped binary as base64 JSON envelopes so DC record sizes match chaff.
-                if data.len() <= common_slice {
-                    let inner = json!({ "kind": "bin", "d": STANDARD.encode(&data) }).to_string();
-                    return Some(self.seal_and_fanout_json(&inner, recipients, cmds));
+            let enc = if is_bin {
+                ChunkEncoding::Bin
+            } else {
+                ChunkEncoding::Json
+            };
+            let chunks = split_into_chunks(enc, &payload_bytes, common_slice);
+            if !self.shaped_chunks_finishable(chunks.len(), est_wire_bytes, 1) {
+                let cid = chunks.first().map(|c| c.id.clone()).unwrap_or_default();
+                cmds.push(RoomCommand::EmitAssemblyDropped {
+                    from: self.self_peer_id.clone(),
+                    id: cid,
+                    reason: DropReason::Expired,
+                });
+                return None;
+            }
+            for c in chunks.into_iter().rev() {
+                if let Ok(cj) = serde_json::to_string(&c) {
+                    self.pending_shaped_chunks.push_front(PrechunkedItem {
+                        id: c.id,
+                        json: cj,
+                        targets: vec![direct_to.clone()],
+                        direct_to: Some(direct_to.clone()),
+                    });
                 }
-                let chunks = split_into_chunks(ChunkEncoding::Bin, &data, common_slice);
+            }
+            let first = self.pending_shaped_chunks.pop_front()?;
+            if let Some(sent) =
+                self.seal_and_send_direct_json(&direct_to, &first.json, now_ms, rng, cmds)
+            {
+                let others: Vec<(String, bool)> = recipients
+                    .iter()
+                    .filter(|(id, _)| id != &direct_to)
+                    .cloned()
+                    .collect();
+                if !others.is_empty() {
+                    if let Some(bucket) = crate::padding::padded_length(64 + first.json.len()) {
+                        let chaff = build_chaff_inner_json(bucket);
+                        return Some(sent.max(self.seal_and_fanout_json(&chaff, &others, cmds)));
+                    }
+                }
+                return Some(sent);
+            }
+            return None;
+        }
+
+        let targets: Vec<String> = recipients.iter().map(|(id, _)| id.clone()).collect();
+        let any_relay = recipients.iter().any(|(_, dc)| !dc);
+        let est_wire_bytes = if any_relay { 16_500 } else { 16_436 };
+        if !is_bin {
+            let inner_json = String::from_utf8(payload_bytes).ok()?;
+            if inner_json.len() > common_slice {
+                let chunks =
+                    split_into_chunks(ChunkEncoding::Json, inner_json.as_bytes(), common_slice);
                 if !self.shaped_chunks_finishable(chunks.len(), est_wire_bytes, recipients.len()) {
                     let cid = chunks.first().map(|c| c.id.clone()).unwrap_or_default();
                     cmds.push(RoomCommand::EmitAssemblyDropped {
@@ -1858,13 +2349,42 @@ impl RoomEngine {
                             id: c.id,
                             json: cj,
                             targets: targets.clone(),
+                            direct_to: None,
                         });
                     }
                 }
                 let first = self.pending_shaped_chunks.pop_front()?;
-                Some(self.seal_and_fanout_json(&first.json, recipients, cmds))
+                return Some(self.seal_and_fanout_json(&first.json, recipients, cmds));
+            }
+            return Some(self.seal_and_fanout_json(&inner_json, recipients, cmds));
+        }
+        // Always emit shaped binary as base64 JSON envelopes so DC record sizes match chaff.
+        if payload_bytes.len() <= common_slice {
+            let inner = json!({ "kind": "bin", "d": STANDARD.encode(&payload_bytes) }).to_string();
+            return Some(self.seal_and_fanout_json(&inner, recipients, cmds));
+        }
+        let chunks = split_into_chunks(ChunkEncoding::Bin, &payload_bytes, common_slice);
+        if !self.shaped_chunks_finishable(chunks.len(), est_wire_bytes, recipients.len()) {
+            let cid = chunks.first().map(|c| c.id.clone()).unwrap_or_default();
+            cmds.push(RoomCommand::EmitAssemblyDropped {
+                from: self.self_peer_id.clone(),
+                id: cid,
+                reason: DropReason::Expired,
+            });
+            return None;
+        }
+        for c in chunks.into_iter().rev() {
+            if let Ok(cj) = serde_json::to_string(&c) {
+                self.pending_shaped_chunks.push_front(PrechunkedItem {
+                    id: c.id,
+                    json: cj,
+                    targets: targets.clone(),
+                    direct_to: None,
+                });
             }
         }
+        let first = self.pending_shaped_chunks.pop_front()?;
+        Some(self.seal_and_fanout_json(&first.json, recipients, cmds))
     }
 
     fn seal_and_fanout_json(
@@ -1963,17 +2483,35 @@ impl RoomEngine {
         let queued: Vec<QueuedOutbound> = self.pending_outbound.drain(..).collect();
         for item in queued {
             match item {
-                QueuedOutbound::Json(j) => self.flush_data_json(&j, now_ms, rng, cmds),
-                QueuedOutbound::Binary(b) => self.flush_data_binary(&b, now_ms, rng, cmds),
+                QueuedOutbound::Json { json, target: None } => {
+                    self.flush_data_json(&json, now_ms, rng, cmds)
+                }
+                QueuedOutbound::Binary { data, target: None } => {
+                    self.flush_data_binary(&data, now_ms, rng, cmds)
+                }
+                QueuedOutbound::Json {
+                    json,
+                    target: Some(to),
+                } => {
+                    let _ = self.flush_direct_json(&to, &json, now_ms, rng, cmds);
+                }
+                QueuedOutbound::Binary {
+                    data,
+                    target: Some(to),
+                } => {
+                    let _ = self.flush_direct_binary(&to, &data, now_ms, rng, cmds);
+                }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_inner_data(
         &mut self,
         from: &str,
         inner_bytes: &[u8],
         from_dc: bool,
+        is_direct: bool,
         now_ms: u64,
         rng: &mut dyn EntropySource,
         cmds: &mut Vec<RoomCommand>,
@@ -2013,7 +2551,12 @@ impl RoomEngine {
                 let Some(peer) = self.peers.get_mut(from) else {
                     return;
                 };
-                match peer.reassembler.push(now_ms, &chunk) {
+                let res = if is_direct {
+                    peer.direct_reassembler.push(now_ms, &chunk)
+                } else {
+                    peer.reassembler.push(now_ms, &chunk)
+                };
+                match res {
                     ChunkResult::Pending | ChunkResult::DuplicateIgnored => {}
                     ChunkResult::Dropped { id, reason } => {
                         cmds.push(RoomCommand::EmitAssemblyDropped {
@@ -2075,7 +2618,7 @@ impl RoomEngine {
         rng: &mut dyn EntropySource,
         input: RoomInput,
     ) -> Vec<RoomCommand> {
-        let mut cmds = Vec::new();
+        let mut cmds = self.drain_pending_commands();
         match input {
             RoomInput::RosterUpdate { peers } => {
                 let live: BTreeSet<String> = peers
@@ -2123,16 +2666,31 @@ impl RoomEngine {
                     if floor.is_some() {
                         self.departed_order.retain(|x| x != &id);
                     }
-                    let (control_replay, min_skey_gen, retired_skey_epochs, expected_identity) =
-                        match floor {
-                            Some(f) => (
-                                f.control_replay,
-                                f.last_skey_gen,
-                                f.retired_skey_epochs,
-                                f.prior_identity,
-                            ),
-                            None => (ReplayWindow::new(), 0, VecDeque::new(), None),
-                        };
+                    let (
+                        control_replay,
+                        min_skey_gen,
+                        retired_skey_epochs,
+                        min_dskey_gen,
+                        retired_dskey_epochs,
+                        expected_identity,
+                    ) = match floor {
+                        Some(f) => (
+                            f.control_replay,
+                            f.last_skey_gen,
+                            f.retired_skey_epochs,
+                            f.last_dskey_gen,
+                            f.retired_dskey_epochs,
+                            f.prior_identity,
+                        ),
+                        None => (
+                            ReplayWindow::new(),
+                            0,
+                            VecDeque::new(),
+                            0,
+                            VecDeque::new(),
+                            None,
+                        ),
+                    };
                     self.unverified_order.push_back(id.clone());
                     self.peers.insert(
                         id.clone(),
@@ -2145,15 +2703,28 @@ impl RoomEngine {
                             delegation: None,
                             delegation_cert_hash: None,
                             identity_keys: None,
+                            peer_public_keys: None,
                             control_replay,
                             inbound_skey: None,
                             min_skey_gen,
                             retired_skey_epochs,
+                            outbound_dskey: None,
+                            dskey_sent_epoch: None,
+                            inbound_dskey: None,
+                            min_dskey_gen,
+                            retired_dskey_epochs,
                             pending_inbound: VecDeque::new(),
                             pending_inbound_bytes: 0,
+                            pending_direct_inbound: VecDeque::new(),
+                            pending_direct_inbound_bytes: 0,
                             skey_sent_epoch: None,
                             pending_media_purge: false,
                             reassembler: ChunkReassembler::new(
+                                self.limits.max_concurrent_assemblies,
+                                self.limits.max_assembly_bytes,
+                                self.limits.max_assembly_age_ms,
+                            ),
+                            direct_reassembler: ChunkReassembler::new(
                                 self.limits.max_concurrent_assemblies,
                                 self.limits.max_assembly_bytes,
                                 self.limits.max_assembly_age_ms,
@@ -2224,7 +2795,7 @@ impl RoomEngine {
                             else {
                                 return cmds;
                             };
-                            let (id_keys, id_fp, del_info, del_cert_hash) = match val.get("id") {
+                            let (id_keys, id_fp, del_info, del_cert_hash, pub_keys) = match val.get("id") {
                                 Some(v) if !v.is_null() => {
                                     let Ok(a) =
                                         serde_json::from_value::<IdentityAssertion>(v.clone())
@@ -2254,9 +2825,21 @@ impl RoomEngine {
                                         Some(cert) => delegation_cert_hash(&self.cfg, cert),
                                         None => None,
                                     };
-                                    (Some((ed_pub, mldsa_pub)), Some(fp), del, ch)
+                                    let pk = PeerPublicKeys {
+                                        ed_pub: a.ed_pub.clone(),
+                                        mldsa_pub: a.mldsa_pub.clone(),
+                                        root_ed_pub: a
+                                            .delegation
+                                            .as_ref()
+                                            .map(|c| c.root_ed_pub.clone()),
+                                        root_mldsa_pub: a
+                                            .delegation
+                                            .as_ref()
+                                            .map(|c| c.root_mldsa_pub.clone()),
+                                    };
+                                    (Some((ed_pub, mldsa_pub)), Some(fp), del, ch, Some(pk))
                                 }
-                                _ => (None, None, None, None),
+                                _ => (None, None, None, None, None),
                             };
                             let Some(peer_expected) =
                                 self.peers.get(&from).map(|p| p.expected_identity.clone())
@@ -2341,6 +2924,7 @@ impl RoomEngine {
                             peer.verified = true;
                             peer.rk = Some(rk);
                             peer.identity_keys = id_keys;
+                            peer.peer_public_keys = pub_keys;
                             peer.identity = id_fp.clone();
                             peer.delegation = del_info.clone();
                             peer.delegation_cert_hash = del_cert_hash;
@@ -2356,6 +2940,11 @@ impl RoomEngine {
                                 self.rotate_skey_with_reason(now_ms, rng, false, &mut cmds);
                             } else if let Some(cmd) = self.send_skey_to(&from, now_ms, rng) {
                                 cmds.push(cmd);
+                            }
+                            if self.limits.cover_traffic.enabled
+                                && self.limits.cover_traffic.shape_real_traffic
+                            {
+                                let _ = self.ensure_dskey_for_peer(&from, now_ms, rng, &mut cmds);
                             }
                             self.maybe_initiate_webrtc(&from, &mut cmds);
                             self.drain_pending_outbound(now_ms, rng, &mut cmds);
@@ -2477,7 +3066,8 @@ impl RoomEngine {
                                                 });
                                             if let Some(inner) = inner_opt {
                                                 self.handle_inner_data(
-                                                    &from, &inner, from_dc, now_ms, rng, &mut cmds,
+                                                    &from, &inner, from_dc, false, now_ms, rng,
+                                                    &mut cmds,
                                                 );
                                             }
                                         }
@@ -2489,6 +3079,178 @@ impl RoomEngine {
                                                             &self.cfg,
                                                             &self.room_id,
                                                             &from,
+                                                            &data,
+                                                        )
+                                                    })
+                                                });
+                                            if let Some(plain) = plain_opt {
+                                                cmds.push(RoomCommand::EmitBinary {
+                                                    from: from.clone(),
+                                                    data: plain.to_vec(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "dskey" => {
+                            if !was_verified {
+                                return cmds;
+                            }
+                            let Ok(dskey_msg) = serde_json::from_value::<SkeyMessage>(val) else {
+                                return cmds;
+                            };
+                            let del_invalid = self.peer_delegation_invalid(&from, now_ms);
+                            let Some(p) = self.peers.get(&from) else {
+                                return cmds;
+                            };
+                            let (min_gen, retired_epochs, id_keys) = (
+                                p.min_dskey_gen,
+                                p.retired_dskey_epochs.clone(),
+                                p.identity_keys,
+                            );
+                            if del_invalid || dskey_msg.gen <= min_gen {
+                                return cmds;
+                            }
+                            if let Some(incoming) = unwrap_direct_skey(
+                                &self.cfg,
+                                &self.room_id,
+                                &from,
+                                &self.self_peer_id,
+                                &self.ephemeral_kem,
+                                &dskey_msg,
+                            ) {
+                                if retired_epochs.contains(&incoming.epoch()) {
+                                    return cmds;
+                                }
+                                let Some(spk) = incoming_spk(&dskey_msg) else {
+                                    return cmds;
+                                };
+                                match (id_keys, &dskey_msg.id_sig) {
+                                    (Some((ed_pub, mldsa_pub)), Some(sig)) => {
+                                        if !verify_dskey_identity_sig(
+                                            &self.cfg,
+                                            &self.room_id,
+                                            &from,
+                                            &self.self_peer_id,
+                                            &incoming.epoch(),
+                                            dskey_msg.gen,
+                                            dskey_msg.counter,
+                                            &spk,
+                                            &ed_pub,
+                                            &mldsa_pub,
+                                            sig,
+                                        ) {
+                                            return cmds;
+                                        }
+                                    }
+                                    (None, None) => {}
+                                    _ => return cmds,
+                                }
+                                let (pending_direct, pending_mixed) = {
+                                    let peer = self.peers.get_mut(&from).expect("exists");
+                                    let installed = match peer.inbound_dskey {
+                                        Some(ref mut existing) => existing.install_update(incoming),
+                                        None => {
+                                            peer.inbound_dskey = Some(incoming.with_retired_epochs(
+                                                peer.retired_dskey_epochs.clone(),
+                                            ));
+                                            true
+                                        }
+                                    };
+                                    if !installed {
+                                        return cmds;
+                                    }
+                                    peer.min_dskey_gen = dskey_msg.gen;
+                                    peer.pending_direct_inbound_bytes = 0;
+                                    let pd = std::mem::take(&mut peer.pending_direct_inbound);
+                                    let pm = if peer.inbound_skey.is_none() {
+                                        std::mem::take(&mut peer.pending_inbound)
+                                    } else {
+                                        VecDeque::new()
+                                    };
+                                    (pd, pm)
+                                };
+                                let mut remaining_mixed = VecDeque::new();
+                                let mut remaining_mixed_bytes = 0usize;
+                                for item in pending_mixed {
+                                    match item {
+                                        PendingInboundData::Json { env, from_dc } => {
+                                            let inner_opt =
+                                                self.peers.get_mut(&from).and_then(|p| {
+                                                    p.inbound_dskey.as_mut().and_then(|dsk| {
+                                                        dsk.open_direct_json(
+                                                            &self.cfg,
+                                                            &self.room_id,
+                                                            &from,
+                                                            &self.self_peer_id,
+                                                            &env,
+                                                        )
+                                                    })
+                                                });
+                                            if let Some(inner) = inner_opt {
+                                                self.handle_inner_data(
+                                                    &from, &inner, from_dc, true, now_ms, rng,
+                                                    &mut cmds,
+                                                );
+                                            } else {
+                                                remaining_mixed_bytes = remaining_mixed_bytes
+                                                    .saturating_add(env.ct.len());
+                                                remaining_mixed.push_back(
+                                                    PendingInboundData::Json { env, from_dc },
+                                                );
+                                            }
+                                        }
+                                        PendingInboundData::Binary(data) => {
+                                            remaining_mixed_bytes = remaining_mixed_bytes
+                                                .saturating_add(data.len());
+                                            remaining_mixed
+                                                .push_back(PendingInboundData::Binary(data));
+                                        }
+                                    }
+                                }
+                                if !remaining_mixed.is_empty() {
+                                    if let Some(p) = self.peers.get_mut(&from) {
+                                        p.pending_inbound = remaining_mixed;
+                                        p.pending_inbound_bytes = remaining_mixed_bytes;
+                                    }
+                                } else if let Some(p) = self.peers.get_mut(&from) {
+                                    if p.inbound_skey.is_none() {
+                                        p.pending_inbound_bytes = 0;
+                                    }
+                                }
+                                for item in pending_direct {
+                                    match item {
+                                        PendingInboundData::Json { env, from_dc } => {
+                                            let inner_opt =
+                                                self.peers.get_mut(&from).and_then(|p| {
+                                                    p.inbound_dskey.as_mut().and_then(|dsk| {
+                                                        dsk.open_direct_json(
+                                                            &self.cfg,
+                                                            &self.room_id,
+                                                            &from,
+                                                            &self.self_peer_id,
+                                                            &env,
+                                                        )
+                                                    })
+                                                });
+                                            if let Some(inner) = inner_opt {
+                                                self.handle_inner_data(
+                                                    &from, &inner, from_dc, true, now_ms, rng,
+                                                    &mut cmds,
+                                                );
+                                            }
+                                        }
+                                        PendingInboundData::Binary(data) => {
+                                            let plain_opt =
+                                                self.peers.get_mut(&from).and_then(|p| {
+                                                    p.inbound_dskey.as_mut().and_then(|dsk| {
+                                                        dsk.open_direct_binary(
+                                                            &self.cfg,
+                                                            &self.room_id,
+                                                            &from,
+                                                            &self.self_peer_id,
                                                             &data,
                                                         )
                                                     })
@@ -2653,16 +3415,41 @@ impl RoomEngine {
                     return cmds;
                 }
 
-                // Otherwise try data path (peer's Sender Key).
+                // Otherwise try data path (group Sender Key, then pairwise direct Sender Key).
                 if self.peer_delegation_invalid(&from, now_ms) {
                     self.evict_invalid_delegated_peers(now_ms, rng, &mut cmds);
                     return cmds;
                 }
-                let inner_opt = {
+                let opened_opt = {
                     let peer = self.peers.get_mut(&from).expect("exists");
-                    if peer.inbound_skey.is_none() {
-                        if peer.verified
-                            && peer.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
+                    let group = peer
+                        .inbound_skey
+                        .as_mut()
+                        .and_then(|sk| sk.open_data_json(&self.cfg, &self.room_id, &from, &env))
+                        .map(|inner| (inner, false));
+                    if group.is_some() {
+                        group
+                    } else {
+                        peer.inbound_dskey
+                            .as_mut()
+                            .and_then(|dsk| {
+                                dsk.open_direct_json(
+                                    &self.cfg,
+                                    &self.room_id,
+                                    &from,
+                                    &self.self_peer_id,
+                                    &env,
+                                )
+                            })
+                            .map(|inner| (inner, true))
+                    }
+                };
+                if let Some((inner, is_direct)) = opened_opt {
+                    self.handle_inner_data(&from, &inner, false, is_direct, now_ms, rng, &mut cmds);
+                } else {
+                    let peer = self.peers.get_mut(&from).expect("exists");
+                    if peer.verified && peer.inbound_skey.is_none() {
+                        if peer.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
                             && peer.pending_inbound_bytes.saturating_add(payload.len())
                                 <= self.limits.max_assembly_bytes
                         {
@@ -2672,14 +3459,21 @@ impl RoomEngine {
                                 from_dc: false,
                             });
                         }
-                        return cmds;
+                    } else if peer.verified && peer.inbound_dskey.is_none() {
+                        if peer.pending_direct_inbound.len() < MAX_PENDING_INBOUND_FRAMES
+                            && peer
+                                .pending_direct_inbound_bytes
+                                .saturating_add(payload.len())
+                                <= self.limits.max_assembly_bytes
+                        {
+                            peer.pending_direct_inbound_bytes += payload.len();
+                            peer.pending_direct_inbound
+                                .push_back(PendingInboundData::Json {
+                                    env,
+                                    from_dc: false,
+                                });
+                        }
                     }
-                    peer.inbound_skey
-                        .as_mut()
-                        .and_then(|sk| sk.open_data_json(&self.cfg, &self.room_id, &from, &env))
-                };
-                if let Some(inner) = inner_opt {
-                    self.handle_inner_data(&from, &inner, false, now_ms, rng, &mut cmds);
                 }
             }
 
@@ -2694,10 +3488,37 @@ impl RoomEngine {
                 let Some(env) = JsonEnvelope::from_json_str(&text) else {
                     return cmds;
                 };
-                let inner_opt = match self.peers.get_mut(&from) {
-                    Some(p) if p.inbound_skey.is_none() => {
-                        if p.verified
-                            && p.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
+                let opened_opt = match self.peers.get_mut(&from) {
+                    Some(p) => {
+                        let group = p
+                            .inbound_skey
+                            .as_mut()
+                            .and_then(|sk| sk.open_data_json(&self.cfg, &self.room_id, &from, &env))
+                            .map(|inner| (inner, false));
+                        if group.is_some() {
+                            group
+                        } else {
+                            p.inbound_dskey
+                                .as_mut()
+                                .and_then(|dsk| {
+                                    dsk.open_direct_json(
+                                        &self.cfg,
+                                        &self.room_id,
+                                        &from,
+                                        &self.self_peer_id,
+                                        &env,
+                                    )
+                                })
+                                .map(|inner| (inner, true))
+                        }
+                    }
+                    None => return cmds,
+                };
+                if let Some((inner, is_direct)) = opened_opt {
+                    self.handle_inner_data(&from, &inner, true, is_direct, now_ms, rng, &mut cmds);
+                } else if let Some(p) = self.peers.get_mut(&from) {
+                    if p.verified && p.inbound_skey.is_none() {
+                        if p.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
                             && p.pending_inbound_bytes.saturating_add(text.len())
                                 <= self.limits.max_assembly_bytes
                         {
@@ -2705,16 +3526,16 @@ impl RoomEngine {
                             p.pending_inbound
                                 .push_back(PendingInboundData::Json { env, from_dc: true });
                         }
-                        return cmds;
+                    } else if p.verified && p.inbound_dskey.is_none() {
+                        if p.pending_direct_inbound.len() < MAX_PENDING_INBOUND_FRAMES
+                            && p.pending_direct_inbound_bytes.saturating_add(text.len())
+                                <= self.limits.max_assembly_bytes
+                        {
+                            p.pending_direct_inbound_bytes += text.len();
+                            p.pending_direct_inbound
+                                .push_back(PendingInboundData::Json { env, from_dc: true });
+                        }
                     }
-                    Some(p) => p
-                        .inbound_skey
-                        .as_mut()
-                        .and_then(|sk| sk.open_data_json(&self.cfg, &self.room_id, &from, &env)),
-                    None => None,
-                };
-                if let Some(inner) = inner_opt {
-                    self.handle_inner_data(&from, &inner, true, now_ms, rng, &mut cmds);
                 }
             }
 
@@ -2724,6 +3545,39 @@ impl RoomEngine {
                 }
                 if self.peer_delegation_invalid(&from, now_ms) {
                     self.evict_invalid_delegated_peers(now_ms, rng, &mut cmds);
+                    return cmds;
+                }
+                if data.first() == Some(&PREFIX_BINARY_DIRECT) {
+                    let plain_opt = match self.peers.get_mut(&from) {
+                        Some(p) if p.inbound_dskey.is_none() => {
+                            if p.verified
+                                && p.pending_direct_inbound.len() < MAX_PENDING_INBOUND_FRAMES
+                                && p.pending_direct_inbound_bytes.saturating_add(data.len())
+                                    <= self.limits.max_assembly_bytes
+                            {
+                                p.pending_direct_inbound_bytes += data.len();
+                                p.pending_direct_inbound
+                                    .push_back(PendingInboundData::Binary(data));
+                            }
+                            return cmds;
+                        }
+                        Some(p) => p.inbound_dskey.as_mut().and_then(|dsk| {
+                            dsk.open_direct_binary(
+                                &self.cfg,
+                                &self.room_id,
+                                &from,
+                                &self.self_peer_id,
+                                &data,
+                            )
+                        }),
+                        None => None,
+                    };
+                    if let Some(plain) = plain_opt {
+                        cmds.push(RoomCommand::EmitBinary {
+                            from,
+                            data: plain.to_vec(),
+                        });
+                    }
                     return cmds;
                 }
                 let plain_opt = match self.peers.get_mut(&from) {
@@ -2791,7 +3645,7 @@ impl RoomEngine {
                         .and_then(|sk| sk.open_data_json(&self.cfg, &self.room_id, &from, &env))
                 });
                 if let Some(inner) = inner_opt {
-                    self.handle_inner_data(&from, &inner, false, now_ms, rng, &mut cmds);
+                    self.handle_inner_data(&from, &inner, false, false, now_ms, rng, &mut cmds);
                 }
             }
 
@@ -2859,7 +3713,13 @@ impl RoomEngine {
                 let inner = json!({ "kind": "msg", "payload": payload }).to_string();
                 if self.limits.cover_traffic.enabled && self.limits.cover_traffic.shape_real_traffic
                 {
-                    self.enqueue_shaped(QueuedOutbound::Json(inner), &mut cmds);
+                    self.enqueue_shaped(
+                        QueuedOutbound::Json {
+                            json: inner,
+                            target: None,
+                        },
+                        &mut cmds,
+                    );
                 } else {
                     self.flush_data_json(&inner, now_ms, rng, &mut cmds);
                 }
@@ -2871,7 +3731,13 @@ impl RoomEngine {
                 }
                 if self.limits.cover_traffic.enabled && self.limits.cover_traffic.shape_real_traffic
                 {
-                    self.enqueue_shaped(QueuedOutbound::Binary(data), &mut cmds);
+                    self.enqueue_shaped(
+                        QueuedOutbound::Binary {
+                            data,
+                            target: None,
+                        },
+                        &mut cmds,
+                    );
                 } else {
                     self.flush_data_binary(&data, now_ms, rng, &mut cmds);
                 }
@@ -2990,13 +3856,14 @@ impl RoomEngine {
 
                 let peer_ids: Vec<String> = self.peers.keys().cloned().collect();
                 for id in peer_ids {
-                    let dropped = self
-                        .peers
-                        .get_mut(&id)
-                        .expect("exists")
-                        .reassembler
-                        .expire(now_ms);
-                    for (cid, reason) in dropped {
+                    let (dropped, dropped_direct) = {
+                        let p = self.peers.get_mut(&id).expect("exists");
+                        (
+                            p.reassembler.expire(now_ms),
+                            p.direct_reassembler.expire(now_ms),
+                        )
+                    };
+                    for (cid, reason) in dropped.into_iter().chain(dropped_direct) {
                         cmds.push(RoomCommand::EmitAssemblyDropped {
                             from: id.clone(),
                             id: cid,

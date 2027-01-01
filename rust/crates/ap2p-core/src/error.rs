@@ -28,6 +28,8 @@ pub enum CoreError {
     SealedStateRejected(&'static str),
     /// Data requested before the peer's session state or `skey` is available.
     NotReady(&'static str),
+    /// Target peer is not currently present and verified in the room.
+    PeerNotVerified,
     /// Invalid caller-supplied input (for example, malformed invite endpoint or parameter).
     InvalidInput(&'static str),
 }
@@ -46,6 +48,7 @@ impl fmt::Display for CoreError {
             Self::CryptoFailure(msg) => write!(f, "crypto failure: {msg}"),
             Self::SealedStateRejected(msg) => write!(f, "sealed state rejected: {msg}"),
             Self::NotReady(msg) => write!(f, "not ready: {msg}"),
+            Self::PeerNotVerified => write!(f, "peer not verified in room"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
     }

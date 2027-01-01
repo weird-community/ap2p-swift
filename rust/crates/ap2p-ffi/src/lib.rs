@@ -72,6 +72,7 @@ uniffi::setup_scaffolding!("ap2p_ffi");
 pub enum FfiError {
     InvalidArgument { msg: String },
     Crypto { msg: String },
+    PeerNotFound { peer_id: String },
     Disposed,
 }
 
@@ -80,6 +81,7 @@ impl fmt::Display for FfiError {
         match self {
             FfiError::InvalidArgument { msg } => write!(f, "invalid argument: {msg}"),
             FfiError::Crypto { msg } => write!(f, "crypto error: {msg}"),
+            FfiError::PeerNotFound { peer_id } => write!(f, "peer not found: {peer_id}"),
             FfiError::Disposed => write!(f, "handle disposed"),
         }
     }
@@ -903,6 +905,30 @@ impl FfiHybridIdentity {
         let id = with_ref(&cfg.inner, |c| {
             HybridIdentity::from_seed_b64url(&seed_b64url, c).map_err(inv)
         })?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Some(id)),
+        }))
+    }
+
+    #[uniffi::constructor]
+    pub fn from_key_seeds(ed_seed: Vec<u8>, mldsa_seed: Vec<u8>) -> Result<Arc<Self>, FfiError> {
+        let ed_seed = Zeroizing::new(ed_seed);
+        let mldsa_seed = Zeroizing::new(mldsa_seed);
+        let ed: Zeroizing<[u8; 32]> = Zeroizing::new(exact(&ed_seed, "ed25519 seed")?);
+        let ml: Zeroizing<[u8; 32]> = Zeroizing::new(exact(&mldsa_seed, "mldsa65 seed")?);
+        let id = HybridIdentity::from_key_seeds(&ed, &ml).map_err(inv)?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Some(id)),
+        }))
+    }
+
+    #[uniffi::constructor]
+    pub fn from_key_seeds_b64url(
+        ed_seed_b64url: String,
+        mldsa_seed_b64url: String,
+    ) -> Result<Arc<Self>, FfiError> {
+        let id = HybridIdentity::from_key_seeds_b64url(&ed_seed_b64url, &mldsa_seed_b64url)
+            .map_err(inv)?;
         Ok(Arc::new(Self {
             inner: Mutex::new(Some(id)),
         }))
@@ -2251,6 +2277,73 @@ impl FfiMailboxEngine {
         })
     }
 
+    pub fn ingest_polled_items_for_json(
+        &self,
+        endpoint_id: String,
+        bucket: String,
+        oldest_seq: Option<String>,
+        items_json: String,
+    ) -> Result<String, FfiError> {
+        let items: Vec<PollItemDto> = serde_json::from_str(&items_json).map_err(inv)?;
+        let mut decoded = Vec::with_capacity(items.len());
+        for it in items {
+            if let Ok(bytes) = STANDARD.decode(&it.payload_b64) {
+                decoded.push((it.seq, bytes));
+            }
+        }
+        let refs: Vec<(&str, &[u8])> = decoded
+            .iter()
+            .map(|(s, b)| (s.as_str(), b.as_slice()))
+            .collect();
+        with_mut(&self.inner, |m| {
+            let entries: Vec<Value> = m
+                .ingest_polled_items_for(&endpoint_id, &bucket, oldest_seq.as_deref(), &refs)
+                .into_iter()
+                .map(|it| {
+                    json!({
+                        "bucket": it.bucket,
+                        "seq": it.seq,
+                        "value": it.value,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&entries).map_err(crypto_err)
+        })
+    }
+
+    pub fn open_blob_in_bucket_json(
+        &self,
+        bucket: String,
+        blob: Vec<u8>,
+    ) -> Result<Option<String>, FfiError> {
+        with_ref(&self.inner, |m| {
+            Ok(m.open_blob_in_bucket(&bucket, &blob)
+                .and_then(|v| serde_json::to_string(&v).ok()))
+        })
+    }
+
+    pub fn set_cursor_for(
+        &self,
+        endpoint_id: String,
+        bucket: String,
+        seq_decimal: String,
+    ) -> Result<(), FfiError> {
+        with_mut(&self.inner, |m| {
+            m.set_cursor_for(&endpoint_id, &bucket, &seq_decimal)
+                .map_err(inv)
+        })
+    }
+
+    pub fn export_cursors_json(&self) -> Result<String, FfiError> {
+        with_ref(&self.inner, |m| m.export_cursors_json().map_err(crypto_err))
+    }
+
+    pub fn import_cursors_json(&self, cursors_json: String) -> Result<(), FfiError> {
+        with_mut(&self.inner, |m| {
+            m.import_cursors_json(&cursors_json).map_err(inv)
+        })
+    }
+
     pub fn dispose(&self) {
         dispose_mutex(&self.inner);
     }
@@ -2527,6 +2620,68 @@ impl FfiRoomEngine {
         with_ref(&self.inner, |r| {
             Ok(r.peer_delegation(&peer_id)
                 .and_then(|d| serde_json::to_string(d).ok()))
+        })
+    }
+
+    pub fn peer_public_keys_json(&self, peer_id: String) -> Result<Option<String>, FfiError> {
+        with_ref(&self.inner, |r| {
+            Ok(r.peer_public_keys(&peer_id)
+                .and_then(|pk| serde_json::to_string(pk).ok()))
+        })
+    }
+
+    pub fn peer_transport(&self, peer_id: String) -> Result<Option<String>, FfiError> {
+        with_ref(&self.inner, |r| {
+            Ok(r.peer_transport(&peer_id).map(ToString::to_string))
+        })
+    }
+
+    pub fn drain_pending_commands_json(&self) -> Result<String, FfiError> {
+        with_mut(&self.inner, |r| {
+            let out = r.drain_pending_commands();
+            let cmds: Vec<Value> = out.into_iter().map(command_to_value).collect();
+            serde_json::to_string(&cmds).map_err(crypto_err)
+        })
+    }
+
+    pub fn send_json_to_json(
+        &self,
+        now_ms: u64,
+        to: String,
+        payload_json: String,
+    ) -> Result<String, FfiError> {
+        let payload: Value = serde_json::from_str(&payload_json).map_err(inv)?;
+        with_mut(&self.inner, |r| {
+            let out = r
+                .send_json_to(now_ms, &mut OsRng, &to, payload)
+                .map_err(|e| match e {
+                    ap2p_core::CoreError::PeerNotVerified => {
+                        FfiError::PeerNotFound { peer_id: to.clone() }
+                    }
+                    other => inv(other),
+                })?;
+            let cmds: Vec<Value> = out.into_iter().map(command_to_value).collect();
+            serde_json::to_string(&cmds).map_err(crypto_err)
+        })
+    }
+
+    pub fn send_binary_to_json(
+        &self,
+        now_ms: u64,
+        to: String,
+        data: Vec<u8>,
+    ) -> Result<String, FfiError> {
+        with_mut(&self.inner, |r| {
+            let out = r
+                .send_binary_to(now_ms, &mut OsRng, &to, &data)
+                .map_err(|e| match e {
+                    ap2p_core::CoreError::PeerNotVerified => {
+                        FfiError::PeerNotFound { peer_id: to.clone() }
+                    }
+                    other => inv(other),
+                })?;
+            let cmds: Vec<Value> = out.into_iter().map(command_to_value).collect();
+            serde_json::to_string(&cmds).map_err(crypto_err)
         })
     }
 

@@ -27,7 +27,11 @@ use base64::Engine as _;
 use serde_json::Value;
 
 fn vectors_dir() -> &'static Path {
-    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors"))
+    let primary = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors"));
+    if primary.exists() {
+        return primary;
+    }
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../spec/vectors"))
 }
 
 fn load(name: &str) -> Value {

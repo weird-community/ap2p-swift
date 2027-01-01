@@ -16,6 +16,7 @@ use crate::replay::{split_iv, ReplayWindow, Sealer};
 pub const ENVELOPE_VERSION: i64 = 1;
 pub const PREFIX_BINARY_DC: u8 = 0x01;
 pub const PREFIX_MAILBOX: u8 = 0x02;
+pub const PREFIX_BINARY_DIRECT: u8 = 0x03;
 pub const MIN_BINARY_FRAME_LEN: usize = 1 + 12 + 256 + 16; // 285 bytes
 
 /// Wire representation of `{"v":1,"cn":"<b64>","iv":"<b64>","ct":"<b64>"}` (control)
@@ -133,6 +134,10 @@ fn derive_ctrl_key(k_sig: &[u8; 32], conn_nonce: &[u8; 16]) -> Zeroizing<[u8; 32
 
 pub fn data_aad(cfg: &NamespaceConfig, room_id: &str, from: &str) -> Vec<u8> {
     format!("{}|data/v1|{room_id}|{from}", cfg.namespace()).into_bytes()
+}
+
+pub fn direct_data_aad(cfg: &NamespaceConfig, room_id: &str, from: &str, to: &str) -> Vec<u8> {
+    format!("{}|ddata/v1|{room_id}|{from}|{to}", cfg.namespace()).into_bytes()
 }
 
 pub fn mailbox_aad(cfg: &NamespaceConfig, mailbox_room_id: &str) -> Vec<u8> {

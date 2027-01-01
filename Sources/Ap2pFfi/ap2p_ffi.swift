@@ -932,6 +932,24 @@ open class FfiHybridIdentity:
     }
 
     
+public static func fromKeySeeds(edSeed: Data, mldsaSeed: Data)throws  -> FfiHybridIdentity {
+    return try  FfiConverterTypeFfiHybridIdentity.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds(
+        FfiConverterData.lower(edSeed),
+        FfiConverterData.lower(mldsaSeed),$0
+    )
+})
+}
+    
+public static func fromKeySeedsB64url(edSeedB64url: String, mldsaSeedB64url: String)throws  -> FfiHybridIdentity {
+    return try  FfiConverterTypeFfiHybridIdentity.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds_b64url(
+        FfiConverterString.lower(edSeedB64url),
+        FfiConverterString.lower(mldsaSeedB64url),$0
+    )
+})
+}
+    
 public static func fromSeed(seed: Data, cfg: FfiNamespaceConfig)throws  -> FfiHybridIdentity {
     return try  FfiConverterTypeFfiHybridIdentity.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_seed(
@@ -1515,15 +1533,25 @@ public protocol FfiMailboxEngineProtocol : AnyObject {
     
     func dispose() 
     
+    func exportCursorsJson() throws  -> String
+    
+    func importCursorsJson(cursorsJson: String) throws 
+    
     func ingestPolledForJson(endpointId: String, bucket: String, oldestSeq: String?, itemsJson: String) throws  -> String
     
+    func ingestPolledItemsForJson(endpointId: String, bucket: String, oldestSeq: String?, itemsJson: String) throws  -> String
+    
     func ingestPolledJson(bucket: String, oldestSeq: String?, itemsJson: String) throws  -> String
+    
+    func openBlobInBucketJson(bucket: String, blob: Data) throws  -> String?
     
     func pollTargetsForJson(endpointId: String, nowUnixS: UInt64) throws  -> String
     
     func pollTargetsJson(nowUnixS: UInt64) throws  -> String
     
     func redactedString()  -> String
+    
+    func setCursorFor(endpointId: String, bucket: String, seqDecimal: String) throws 
     
 }
 
@@ -1622,9 +1650,34 @@ open func dispose() {try! rustCall() {
 }
 }
     
+open func exportCursorsJson()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffimailboxengine_export_cursors_json(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func importCursorsJson(cursorsJson: String)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffimailboxengine_import_cursors_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(cursorsJson),$0
+    )
+}
+}
+    
 open func ingestPolledForJson(endpointId: String, bucket: String, oldestSeq: String?, itemsJson: String)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(endpointId),
+        FfiConverterString.lower(bucket),
+        FfiConverterOptionString.lower(oldestSeq),
+        FfiConverterString.lower(itemsJson),$0
+    )
+})
+}
+    
+open func ingestPolledItemsForJson(endpointId: String, bucket: String, oldestSeq: String?, itemsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_items_for_json(self.uniffiClonePointer(),
         FfiConverterString.lower(endpointId),
         FfiConverterString.lower(bucket),
         FfiConverterOptionString.lower(oldestSeq),
@@ -1639,6 +1692,15 @@ open func ingestPolledJson(bucket: String, oldestSeq: String?, itemsJson: String
         FfiConverterString.lower(bucket),
         FfiConverterOptionString.lower(oldestSeq),
         FfiConverterString.lower(itemsJson),$0
+    )
+})
+}
+    
+open func openBlobInBucketJson(bucket: String, blob: Data)throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffimailboxengine_open_blob_in_bucket_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(bucket),
+        FfiConverterData.lower(blob),$0
     )
 })
 }
@@ -1665,6 +1727,15 @@ open func redactedString() -> String {
     uniffi_ap2p_ffi_fn_method_ffimailboxengine_redacted_string(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+open func setCursorFor(endpointId: String, bucket: String, seqDecimal: String)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffimailboxengine_set_cursor_for(self.uniffiClonePointer(),
+        FfiConverterString.lower(endpointId),
+        FfiConverterString.lower(bucket),
+        FfiConverterString.lower(seqDecimal),$0
+    )
+}
 }
     
 
@@ -2875,6 +2946,8 @@ public protocol FfiRoomEngineProtocol : AnyObject {
     
     func dispose() 
     
+    func drainPendingCommandsJson() throws  -> String
+    
     func enableMedia(nowMs: UInt64, enabled: Bool) throws  -> String
     
     func exportRevocationsInto(store: FfiRevocationStore) throws 
@@ -2899,7 +2972,11 @@ public protocol FfiRoomEngineProtocol : AnyObject {
     
     func peerMediaRtcPolicy(peerId: String, nowMs: UInt64) throws  -> FfiMediaRtcPolicy
     
+    func peerPublicKeysJson(peerId: String) throws  -> String?
+    
     func peerSafetyNumber(peerId: String, nowMs: UInt64) throws  -> [String]?
+    
+    func peerTransport(peerId: String) throws  -> String?
     
     func pinRoot(rootFpHex: String) throws 
     
@@ -2918,6 +2995,10 @@ public protocol FfiRoomEngineProtocol : AnyObject {
     func selfDelegationUsable(nowMs: UInt64) throws  -> Bool
     
     func selfPeerId() throws  -> String
+    
+    func sendBinaryToJson(nowMs: UInt64, to: String, data: Data) throws  -> String
+    
+    func sendJsonToJson(nowMs: UInt64, to: String, payloadJson: String) throws  -> String
     
     func sendMediaSignalJson(nowMs: UInt64, to: String, payloadJson: String) throws  -> String
     
@@ -2996,6 +3077,13 @@ open func dispose() {try! rustCall() {
     uniffi_ap2p_ffi_fn_method_ffiroomengine_dispose(self.uniffiClonePointer(),$0
     )
 }
+}
+    
+open func drainPendingCommandsJson()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffiroomengine_drain_pending_commands_json(self.uniffiClonePointer(),$0
+    )
+})
 }
     
 open func enableMedia(nowMs: UInt64, enabled: Bool)throws  -> String {
@@ -3096,11 +3184,27 @@ open func peerMediaRtcPolicy(peerId: String, nowMs: UInt64)throws  -> FfiMediaRt
 })
 }
     
+open func peerPublicKeysJson(peerId: String)throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_public_keys_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerId),$0
+    )
+})
+}
+    
 open func peerSafetyNumber(peerId: String, nowMs: UInt64)throws  -> [String]? {
     return try  FfiConverterOptionSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number(self.uniffiClonePointer(),
         FfiConverterString.lower(peerId),
         FfiConverterUInt64.lower(nowMs),$0
+    )
+})
+}
+    
+open func peerTransport(peerId: String)throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_transport(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerId),$0
     )
 })
 }
@@ -3166,6 +3270,26 @@ open func selfDelegationUsable(nowMs: UInt64)throws  -> Bool {
 open func selfPeerId()throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_ap2p_ffi_fn_method_ffiroomengine_self_peer_id(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func sendBinaryToJson(nowMs: UInt64, to: String, data: Data)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffiroomengine_send_binary_to_json(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(nowMs),
+        FfiConverterString.lower(to),
+        FfiConverterData.lower(data),$0
+    )
+})
+}
+    
+open func sendJsonToJson(nowMs: UInt64, to: String, payloadJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_ap2p_ffi_fn_method_ffiroomengine_send_json_to_json(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(nowMs),
+        FfiConverterString.lower(to),
+        FfiConverterString.lower(payloadJson),$0
     )
 })
 }
@@ -5069,6 +5193,8 @@ public enum FfiError {
     )
     case Crypto(msg: String
     )
+    case PeerNotFound(peerId: String
+    )
     case Disposed
 }
 
@@ -5092,7 +5218,10 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
         case 2: return .Crypto(
             msg: try FfiConverterString.read(from: &buf)
             )
-        case 3: return .Disposed
+        case 3: return .PeerNotFound(
+            peerId: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .Disposed
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -5115,8 +5244,13 @@ public struct FfiConverterTypeFfiError: FfiConverterRustBuffer {
             FfiConverterString.write(msg, into: &buf)
             
         
-        case .Disposed:
+        case let .PeerNotFound(peerId):
             writeInt(&buf, Int32(3))
+            FfiConverterString.write(peerId, into: &buf)
+            
+        
+        case .Disposed:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -6356,10 +6490,22 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_dispose() != 60347) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_export_cursors_json() != 47675) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_import_cursors_json() != 63332) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_for_json() != 59212) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_items_for_json() != 6427) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_json() != 15122) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_open_blob_in_bucket_json() != 51121) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_for_json() != 26341) {
@@ -6369,6 +6515,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_redacted_string() != 38830) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_method_ffimailboxengine_set_cursor_for() != 20746) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_method_ffimediaepochkey_derive_step_key() != 15033) {
@@ -6503,6 +6652,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_dispose() != 26911) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_drain_pending_commands_json() != 47755) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_enable_media() != 22297) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6539,7 +6691,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_media_rtc_policy() != 4432) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_public_keys_json() != 40203) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_safety_number() != 33836) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_transport() != 37321) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_pin_root() != 63480) {
@@ -6567,6 +6725,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_peer_id() != 40286) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_binary_to_json() != 31727) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_json_to_json() != 13897) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_media_signal_json() != 5523) {
@@ -6750,6 +6914,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_generate() != 64879) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds() != 31101) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds_b64url() != 55499) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_seed() != 16988) {
