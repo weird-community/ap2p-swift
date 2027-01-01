@@ -598,20 +598,11 @@ final class NwTlsStream: ByteStream, @unchecked Sendable {
                 sem.signal()
             case .waiting(let err):
                 box.lastWaiting = err
-                let failFast: Bool
-                switch err {
-                case .tls, .posix(.EAUTH):
-                    failFast = true
-                default:
-                    failFast = false
+                if box.error == nil {
+                    box.error = Ap2pError.transport("TLS/proxy connect failed: \(err)")
                 }
-                if failFast {
-                    if box.error == nil {
-                        box.error = Ap2pError.transport("TLS/proxy connect failed: \(err)")
-                    }
-                    box.done = true
-                    sem.signal()
-                }
+                box.done = true
+                sem.signal()
             case .failed(let err):
                 box.error = Ap2pError.transport("TLS connect failed: \(err)")
                 box.done = true

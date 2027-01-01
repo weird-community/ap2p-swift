@@ -2144,3 +2144,192 @@ fn revocation_store_roundtrip_saturation_unknown_roots_and_session_recheck() {
         .any(|c| matches!(c, RoomCommand::EmitPeerVerified { peer_id, .. } if peer_id == "00000000000000000000000000001001")));
     let _ = secret;
 }
+
+#[test]
+fn trusted_direct_single_pc_startup_neg_id_and_redundant_restart_suppression() {
+    use ap2p_core::derivations::{derive_room_id, derive_sig_key};
+    use ap2p_core::envelope::{open_control, JsonEnvelope};
+    use ap2p_core::replay::ReplayWindow;
+
+    let cfg = NamespaceConfig::new("org.example.rtc-fix/v1").unwrap();
+    let secret = RoomSecret::from_bytes(vec![0x31u8; 32]).unwrap();
+    let room_id = derive_room_id(&secret, &cfg);
+    let mut rng = DetRng(2027);
+    let id_a = "000000000000000000000000000000aa";
+    let id_b = "000000000000000000000000000000bb";
+    let sdp_offer = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 50000 typ host\r\n";
+    let sdp_ans = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 50001 typ host\r\n";
+
+    let mut a = RoomEngine::new(
+        cfg.clone(),
+        secret.clone(),
+        id_a.into(),
+        None,
+        IpPrivacy::TrustedDirect,
+        true,
+        RoomLimits::default(),
+        1000,
+        &mut rng,
+    )
+    .unwrap();
+    let mut b = RoomEngine::new(
+        cfg.clone(),
+        secret.clone(),
+        id_b.into(),
+        None,
+        IpPrivacy::TrustedDirect,
+        true,
+        RoomLimits::default(),
+        1000,
+        &mut rng,
+    )
+    .unwrap();
+
+    let mut obs = Vec::new();
+    let mut q = Vec::new();
+    for c in a.handle_input(1000, &mut rng, RoomInput::RosterUpdate { peers: vec![id_b.into()] }) {
+        q.push((id_a.to_string(), c));
+    }
+    for c in b.handle_input(1000, &mut rng, RoomInput::RosterUpdate { peers: vec![id_a.into()] }) {
+        q.push((id_b.to_string(), c));
+    }
+    while !q.is_empty() {
+        let batch = std::mem::take(&mut q);
+        for (sender, cmd) in batch {
+            obs.push((sender.clone(), cmd.clone()));
+            match cmd {
+                RoomCommand::SendWsSignal { to, payload } => {
+                    let target = if to == id_a { &mut a } else { &mut b };
+                    for nc in target.handle_input(1001, &mut rng, RoomInput::WsSignal { from: sender, payload }) {
+                        q.push((to.clone(), nc));
+                    }
+                }
+                RoomCommand::EmitPeerVerified { peer_id, .. } => {
+                    // Simulate SDK synchronously evaluating allowsDirect -> true.
+                    let target = if sender == id_a { &mut a } else { &mut b };
+                    for nc in target.handle_input(1001, &mut rng, RoomInput::SetPeerDirectTrust { peer_id, trusted: true }) {
+                        q.push((sender.clone(), nc));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let a_creates: Vec<_> = obs
+        .iter()
+        .filter(|(s, c)| s == id_a && matches!(c, RoomCommand::CreatePeerConnection { .. }))
+        .collect();
+    let b_creates: Vec<_> = obs
+        .iter()
+        .filter(|(s, c)| s == id_b && matches!(c, RoomCommand::CreatePeerConnection { .. }))
+        .collect();
+    assert_eq!(a_creates.len(), 1, "offerer must create exactly 1 PC");
+    assert_eq!(b_creates.len(), 1, "answerer must create exactly 1 PC");
+    assert!(matches!(a_creates[0].1, RoomCommand::CreatePeerConnection { relay_only: false, .. }));
+    assert!(matches!(b_creates[0].1, RoomCommand::CreatePeerConnection { relay_only: false, .. }));
+    assert!(!obs.iter().any(|(_, c)| matches!(c, RoomCommand::ClosePeerConnection { .. })));
+
+    // Offer #1 carries neg_id == 1.
+    let offer1_wire = a
+        .handle_input(1010, &mut rng, RoomInput::LocalOffer { peer_id: id_b.into(), sdp: sdp_offer.into() })
+        .into_iter()
+        .find_map(|c| match c { RoomCommand::SendWsSignal { payload, .. } => Some(payload), _ => None })
+        .expect("offer1");
+    let mut inspect_a = ReplayWindow::new();
+    let k_a = derive_sig_key(&secret, &cfg, id_a).unwrap();
+    let offer1_inner = open_control(&cfg, &room_id, id_a, id_b, &k_a, &JsonEnvelope::from_json_str(&offer1_wire).unwrap(), &mut inspect_a, 16).unwrap();
+    assert_eq!(offer1_inner["neg_id"].as_u64(), Some(1));
+
+    // Answer #1 carries neg_id == 1 and reuses answerer's virgin PC (zero closes).
+    let b_ans_cmds = b.handle_input(1011, &mut rng, RoomInput::WsSignal { from: id_a.into(), payload: offer1_wire });
+    assert!(!b_ans_cmds.iter().any(|c| matches!(c, RoomCommand::ClosePeerConnection { .. })));
+    assert!(b_ans_cmds.iter().any(|c| matches!(c, RoomCommand::CreateAnswer { .. })));
+    let ans1_wire = b
+        .handle_input(1012, &mut rng, RoomInput::LocalAnswer { peer_id: id_a.into(), sdp: sdp_ans.into() })
+        .into_iter()
+        .find_map(|c| match c { RoomCommand::SendWsSignal { payload, .. } => Some(payload), _ => None })
+        .expect("ans1");
+
+    // Advance past dc_open_timeout_ms (10_000ms) without DcOpen -> watchdog closes PC #1 and starts neg_id == 2.
+    let wd_cmds = a.handle_input(11_100, &mut rng, RoomInput::TimerTick);
+    assert!(wd_cmds.iter().any(|c| matches!(c, RoomCommand::ClosePeerConnection { .. })));
+    assert!(wd_cmds.iter().any(|c| matches!(c, RoomCommand::CreatePeerConnection { relay_only: false, .. })));
+    assert!(wd_cmds.iter().any(|c| matches!(c, RoomCommand::CreateOffer { .. })));
+
+    // Stale answer #1 (neg_id: 1) arriving during neg_id == 2 must be dropped!
+    let stale_ans_cmds = a.handle_input(11_101, &mut rng, RoomInput::WsSignal { from: id_b.into(), payload: ans1_wire });
+    assert!(stale_ans_cmds.is_empty(), "stale answer with old neg_id must be dropped");
+}
+
+#[test]
+fn late_trust_promotion_ignores_redundant_restart_and_drops_stale_ice_and_answer() {
+    let cfg = NamespaceConfig::new("org.example.rtc-late/v1").unwrap();
+    let secret = RoomSecret::from_bytes(vec![0x55u8; 32]).unwrap();
+    let mut rng = DetRng(2028);
+    let id_a = "0000000000000000000000000000001a";
+    let id_b = "0000000000000000000000000000002b";
+    let sdp_offer = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 41885439 203.0.113.10 3478 typ relay raddr 0.0.0.0 rport 0\r\n";
+    let sdp_ans = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 41885439 203.0.113.10 3479 typ relay raddr 0.0.0.0 rport 0\r\n";
+
+    let mut a = RoomEngine::new(cfg.clone(), secret.clone(), id_a.into(), None, IpPrivacy::TrustedDirect, true, RoomLimits::default(), 1000, &mut rng).unwrap();
+    let mut b = RoomEngine::new(cfg.clone(), secret.clone(), id_b.into(), None, IpPrivacy::TrustedDirect, true, RoomLimits::default(), 1000, &mut rng).unwrap();
+
+    let mut q = Vec::new();
+    for c in a.handle_input(1000, &mut rng, RoomInput::RosterUpdate { peers: vec![id_b.into()] }) {
+        q.push((id_a.to_string(), c));
+    }
+    for c in b.handle_input(1000, &mut rng, RoomInput::RosterUpdate { peers: vec![id_a.into()] }) {
+        q.push((id_b.to_string(), c));
+    }
+    while !q.is_empty() {
+        let batch = std::mem::take(&mut q);
+        for (sender, cmd) in batch {
+            match cmd {
+                RoomCommand::SendWsSignal { to, payload } => {
+                    let target = if to == id_a { &mut a } else { &mut b };
+                    for nc in target.handle_input(1001, &mut rng, RoomInput::WsSignal { from: sender, payload }) {
+                        q.push((to.clone(), nc));
+                    }
+                }
+                RoomCommand::EmitPeerVerified { peer_id, .. } => {
+                    // Initial resolution: untrusted (relay_only = true).
+                    let target = if sender == id_a { &mut a } else { &mut b };
+                    for nc in target.handle_input(1001, &mut rng, RoomInput::SetPeerDirectTrust { peer_id, trusted: false }) {
+                        q.push((sender.clone(), nc));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let offer1 = a.handle_input(1010, &mut rng, RoomInput::LocalOffer { peer_id: id_b.into(), sdp: sdp_offer.into() })
+        .into_iter().find_map(|c| match c { RoomCommand::SendWsSignal { payload, .. } => Some(payload), _ => None }).unwrap();
+    let _ = b.handle_input(1011, &mut rng, RoomInput::WsSignal { from: id_a.into(), payload: offer1 });
+    let ans1 = b.handle_input(1012, &mut rng, RoomInput::LocalAnswer { peer_id: id_a.into(), sdp: sdp_ans.into() })
+        .into_iter().find_map(|c| match c { RoomCommand::SendWsSignal { payload, .. } => Some(payload), _ => None }).unwrap();
+    let ice1 = b.handle_input(1013, &mut rng, RoomInput::LocalIceCandidate {
+        peer_id: id_a.into(),
+        candidate: Some("candidate:3 1 udp 41885439 203.0.113.10 3479 typ relay raddr 0.0.0.0 rport 0".into()),
+        sdp_mid: Some("0".into()),
+        sdp_mline_index: Some(0),
+    }).into_iter().find_map(|c| match c { RoomCommand::SendWsSignal { payload, .. } => Some(payload), _ => None }).unwrap();
+
+    // Offerer promotes first (creates PC #2, neg_id == 2).
+    let a_prom = a.handle_input(1020, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_b.into(), trusted: true });
+    assert!(a_prom.iter().any(|c| matches!(c, RoomCommand::ClosePeerConnection { .. })));
+    assert!(a_prom.iter().any(|c| matches!(c, RoomCommand::CreatePeerConnection { relay_only: false, .. })));
+
+    // Answerer promotes right after and sends {"kind":"restart","ask":true,"relay_only":false}.
+    let b_prom = b.handle_input(1021, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_a.into(), trusted: true });
+    let ask_wire = b_prom.into_iter().find_map(|c| match c { RoomCommand::SendWsSignal { payload, .. } => Some(payload), _ => None }).expect("restart ask");
+
+    // Offerer must IGNORE the redundant ask because it is already on relay_only == false!
+    let a_after_ask = a.handle_input(1022, &mut rng, RoomInput::WsSignal { from: id_b.into(), payload: ask_wire });
+    assert!(a_after_ask.is_empty(), "offerer must ignore redundant restart ask for matching policy");
+
+    // Stale answer #1 and ICE #1 from neg_id == 1 must be dropped!
+    assert!(a.handle_input(1023, &mut rng, RoomInput::WsSignal { from: id_b.into(), payload: ans1 }).is_empty());
+    assert!(a.handle_input(1024, &mut rng, RoomInput::WsSignal { from: id_b.into(), payload: ice1 }).is_empty());
+}

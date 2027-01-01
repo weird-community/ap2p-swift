@@ -149,6 +149,7 @@ public struct RoomOptions: Sendable {
     public var allowsDirect: @Sendable (String, Fingerprint?) -> Bool
     public var autoReconnect: Bool
     public var maxReconnectDelaySeconds: Double
+    var pinnedAnchorCerts: [SecCertificate]? = nil
 
     public init(
         wsUrl: String = "",
@@ -468,13 +469,18 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
     private var openSockets: [Int: AsyncWsClient] = [:]
     private var socketOpenedAt: [Int: UInt64] = [:]
     private var connectingEndpoints: Set<Int> = []
+    private var connectGens: [Int: UInt64] = [:]
+    private var nextConnectGen: UInt64 = 1
+    private var connectingTasks: [Int: Task<Void, Never>] = [:]
     private var readerTasks: [Int: Task<Void, Never>] = [:]
     private var reconnectTasks: [Int: Task<Void, Never>] = [:]
     private var reconnectAttempts: [Int: Int] = [:]
     private var fatalEndpoints: Set<Int> = []
     private var peerTransports: [String: PeerTransport] = [:]
     private var peerFingerprints: [String: Fingerprint] = [:]
+    private var peerPcGens: [String: UInt64] = [:]
     private let resolvedEndpoints: [RoomEndpoint]
+    private let pinnedAnchorCerts: [SecCertificate]?
     private let autoReconnect: Bool
     private let maxReconnectDelaySeconds: Double
     private var endpointRosters: [Int: [String]] = [:]
@@ -497,6 +503,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         config: NamespaceConfig,
         revocations: RevocationStore?,
         endpoints: [RoomEndpoint],
+        pinnedAnchorCerts: [SecCertificate]? = nil,
         autoReconnect: Bool,
         maxReconnectDelaySeconds: Double,
         rtcFactory: RtcFactory?,
@@ -511,6 +518,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         self.config = config
         self.revocations = revocations
         self.resolvedEndpoints = endpoints
+        self.pinnedAnchorCerts = pinnedAnchorCerts
         self.autoReconnect = autoReconnect
         self.maxReconnectDelaySeconds = maxReconnectDelaySeconds
         self.pendingInitial = endpoints.count
@@ -526,6 +534,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
             rtcFeedTask?.cancel()
             for (_, t) in readerTasks { t.cancel() }
             for (_, t) in reconnectTasks { t.cancel() }
+            for (_, t) in connectingTasks { t.cancel() }
             rtcInputCont.finish()
             for (_, a) in peers { a.close() }
             for (_, ws) in openSockets { ws.sendClose() }
@@ -631,6 +640,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
             config: options.config,
             revocations: options.revocations,
             endpoints: resolved,
+            pinnedAnchorCerts: options.pinnedAnchorCerts,
             autoReconnect: options.autoReconnect,
             maxReconnectDelaySeconds: options.maxReconnectDelaySeconds,
             rtcFactory: options.rtcFactory,
@@ -643,37 +653,9 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         do {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let coord = ConnectCoordinator(total: resolved.count, continuation: cont)
-                for (idx, ep) in resolved.enumerated() {
-                    Task {
-                        do {
-                            let ws = try await AsyncWsClient.connect(
-                                url: ep.wsUrl,
-                                hostHeader: ep.hostHeader,
-                                originHeader: ep.originHeader,
-                                proxy: ep.proxy,
-                                allowCleartext: ep.allowCleartext
-                            )
-                            let joinData = try encodeJSONFragment(["t": "join", "room": roomId, "peer": pid])
-                            let joinText = String(decoding: joinData, as: UTF8.self)
-                            let accepted = await room.registerEndpoint(index: idx, ws: ws)
-                            if !accepted {
-                                ws.sendClose()
-                                coord.recordFailure(Ap2pError.transport("room closed"))
-                                return
-                            }
-                            do {
-                                try await ws.sendText(joinText)
-                                coord.recordOpen()
-                                await room.startReader(index: idx, ws: ws)
-                            } catch {
-                                await room.unregisterFailedJoin(index: idx)
-                                ws.sendClose()
-                                coord.recordFailure(error)
-                            }
-                        } catch {
-                            await room.recordEndpointFailure(index: idx)
-                            coord.recordFailure(error)
-                        }
+                Task {
+                    for (idx, ep) in resolved.enumerated() {
+                        await room.launchInitialConnect(index: idx, ep: ep, roomId: roomId, peerId: pid, coord: coord)
                     }
                 }
             }
@@ -702,13 +684,82 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         eventQueue.push(.connectionStatus(.joined(activeEndpoints: openSockets.count, totalEndpoints: resolvedEndpoints.count)))
     }
 
-    private func unregisterFailedJoin(index: Int) {
-        openSockets.removeValue(forKey: index)
+    private func allocConnectGen(index: Int) -> UInt64 {
+        let g = nextConnectGen
+        nextConnectGen &+= 1
+        if nextConnectGen == 0 { nextConnectGen = 1 }
+        connectGens[index] = g
+        return g
     }
 
-    private func registerEndpoint(index: Int, ws: AsyncWsClient) -> Bool {
+    private func launchInitialConnect(
+        index: Int,
+        ep: RoomEndpoint,
+        roomId: String,
+        peerId: String,
+        coord: ConnectCoordinator
+    ) {
+        let gen = allocConnectGen(index: index)
+        connectingEndpoints.insert(index)
+        let task = Task { [weak self] in
+            guard let self else {
+                coord.recordFailure(Ap2pError.transport("room closed"))
+                return
+            }
+            do {
+                let ws = try await AsyncWsClient.connect(
+                    url: ep.wsUrl,
+                    hostHeader: ep.hostHeader,
+                    originHeader: ep.originHeader,
+                    proxy: ep.proxy,
+                    allowCleartext: ep.allowCleartext,
+                    pinnedAnchorCerts: self.pinnedAnchorCerts
+                )
+                let joinData = try encodeJSONFragment(["t": "join", "room": roomId, "peer": peerId])
+                let joinText = String(decoding: joinData, as: UTF8.self)
+                let accepted = await self.registerEndpoint(index: index, gen: gen, ws: ws)
+                if !accepted {
+                    ws.sendClose()
+                    coord.recordFailure(Ap2pError.transport("room closed"))
+                    return
+                }
+                do {
+                    try await ws.sendText(joinText)
+                    let stillCurrent = await self.finishInitialJoin(index: index, gen: gen, ws: ws)
+                    if !stillCurrent {
+                        ws.sendClose()
+                        coord.recordFailure(Ap2pError.transport("connect superseded"))
+                        return
+                    }
+                    coord.recordOpen()
+                    await self.startReader(index: index, ws: ws)
+                } catch {
+                    await self.unregisterFailedJoin(index: index, gen: gen, ws: ws)
+                    ws.sendClose()
+                    coord.recordFailure(error)
+                }
+            } catch {
+                await self.recordEndpointFailure(index: index, gen: gen)
+                coord.recordFailure(error)
+            }
+        }
+        connectingTasks[index] = task
+    }
+
+    private func unregisterFailedJoin(index: Int, gen: UInt64, ws: AsyncWsClient) {
+        if openSockets[index] === ws {
+            openSockets.removeValue(forKey: index)
+            socketOpenedAt.removeValue(forKey: index)
+        }
+        if connectGens[index] == gen {
+            connectingEndpoints.remove(index)
+            connectingTasks.removeValue(forKey: index)
+        }
+    }
+
+    private func registerEndpoint(index: Int, gen: UInt64, ws: AsyncWsClient) -> Bool {
         pendingInitial = max(0, pendingInitial - 1)
-        if closed {
+        guard !closed, !fatalEndpoints.contains(index), connectGens[index] == gen, openSockets[index] == nil else {
             return false
         }
         openSockets[index] = ws
@@ -716,8 +767,19 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         return true
     }
 
-    private func recordEndpointFailure(index: Int) {
+    private func finishInitialJoin(index: Int, gen: UInt64, ws: AsyncWsClient) -> Bool {
+        if connectGens[index] == gen {
+            connectingEndpoints.remove(index)
+            connectingTasks.removeValue(forKey: index)
+        }
+        return !closed && !fatalEndpoints.contains(index) && openSockets[index] === ws
+    }
+
+    private func recordEndpointFailure(index: Int, gen: UInt64) {
         pendingInitial = max(0, pendingInitial - 1)
+        guard connectGens[index] == gen else { return }
+        connectingEndpoints.remove(index)
+        connectingTasks.removeValue(forKey: index)
         if !closed && !fatalEndpoints.contains(index) && autoReconnect {
             scheduleReconnect(index: index)
         } else if !closed && openSockets.isEmpty && pendingInitial == 0 {
@@ -757,12 +819,30 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         dispatchCommands(cmds)
     }
 
+    private func handleRtcInputJSON(_ jsonStr: String) {
+        guard !closed else { return }
+        guard let data = jsonStr.data(using: .utf8),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return
+        }
+        if let genNum = obj.removeValue(forKey: "pc_gen") as? NSNumber {
+            let pid = (obj["peer_id"] as? String) ?? (obj["from"] as? String)
+            if let pid, peerPcGens[pid] != genNum.uint64Value {
+                return
+            }
+            guard let cleanData = try? encodeJSONFragment(obj) else { return }
+            feedInputJSON(String(decoding: cleanData, as: UTF8.self))
+            return
+        }
+        feedInputJSON(jsonStr)
+    }
+
     private func startLoops(rtcStream: AsyncStream<String>, tickNs: UInt64) {
         rtcFeedTask = Task { [weak self] in
             for await jsonStr in rtcStream {
                 guard let self else { break }
                 if await self.isClosed() { break }
-                await self.feedInputJSON(jsonStr)
+                await self.handleRtcInputJSON(jsonStr)
             }
         }
         tickTask = Task.detached { [weak self] in
@@ -872,17 +952,39 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         let ep = resolvedEndpoints[index]
         let rid = roomId
         let pid = peerId
+        let gen = allocConnectGen(index: index)
         reconnectTasks[index] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled, let self else { return }
-            await self.attemptReconnectEndpoint(index: index, ep: ep, roomId: rid, peerId: pid)
+            await self.attemptReconnectEndpoint(index: index, gen: gen, ep: ep, roomId: rid, peerId: pid)
         }
     }
 
-    private func attemptReconnectEndpoint(index: Int, ep: RoomEndpoint, roomId: String, peerId: String) async {
-        reconnectTasks.removeValue(forKey: index)
+    private func launchConnectEndpoint(index: Int, ep: RoomEndpoint, roomId: String, peerId: String) {
         guard !closed, !fatalEndpoints.contains(index), openSockets[index] == nil, !connectingEndpoints.contains(index) else { return }
         connectingEndpoints.insert(index)
+        let gen = allocConnectGen(index: index)
+        let t = Task { [weak self] in
+            guard let self else { return }
+            await self.runConnectEndpoint(index: index, gen: gen, ep: ep, roomId: roomId, peerId: peerId)
+        }
+        connectingTasks[index] = t
+    }
+
+    private func attemptReconnectEndpoint(index: Int, gen: UInt64, ep: RoomEndpoint, roomId: String, peerId: String) async {
+        guard !Task.isCancelled, connectGens[index] == gen else { return }
+        let moved = reconnectTasks.removeValue(forKey: index)
+        guard !closed, !fatalEndpoints.contains(index), openSockets[index] == nil, !connectingEndpoints.contains(index) else {
+            return
+        }
+        if let moved {
+            connectingTasks[index] = moved
+        }
+        connectingEndpoints.insert(index)
+        await runConnectEndpoint(index: index, gen: gen, ep: ep, roomId: roomId, peerId: peerId)
+    }
+
+    private func runConnectEndpoint(index: Int, gen: UInt64, ep: RoomEndpoint, roomId: String, peerId: String) async {
         var createdWs: AsyncWsClient?
         do {
             let ws = try await AsyncWsClient.connect(
@@ -890,25 +992,37 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                 hostHeader: ep.hostHeader,
                 originHeader: ep.originHeader,
                 proxy: ep.proxy,
-                allowCleartext: ep.allowCleartext
+                allowCleartext: ep.allowCleartext,
+                pinnedAnchorCerts: pinnedAnchorCerts
             )
             createdWs = ws
             let joinData = try encodeJSONFragment(["t": "join", "room": roomId, "peer": peerId])
             let joinText = String(decoding: joinData, as: UTF8.self)
-            guard !closed, !fatalEndpoints.contains(index), openSockets[index] == nil else {
-                connectingEndpoints.remove(index)
+            guard !closed, !fatalEndpoints.contains(index), connectGens[index] == gen, openSockets[index] == nil else {
+                if connectGens[index] == gen {
+                    connectingEndpoints.remove(index)
+                    connectingTasks.removeValue(forKey: index)
+                }
                 ws.sendClose()
                 return
             }
             openSockets[index] = ws
             socketOpenedAt[index] = DispatchTime.now().uptimeNanoseconds
             try await ws.sendText(joinText)
-            guard !closed, !fatalEndpoints.contains(index), openSockets[index] === ws else {
-                connectingEndpoints.remove(index)
+            guard !closed, !fatalEndpoints.contains(index), connectGens[index] == gen, openSockets[index] === ws else {
+                if openSockets[index] === ws {
+                    openSockets.removeValue(forKey: index)
+                    socketOpenedAt.removeValue(forKey: index)
+                }
+                if connectGens[index] == gen {
+                    connectingEndpoints.remove(index)
+                    connectingTasks.removeValue(forKey: index)
+                }
                 ws.sendClose()
                 return
             }
             connectingEndpoints.remove(index)
+            connectingTasks.removeValue(forKey: index)
             emitJoinedStatus()
             startReader(index: index, ws: ws)
         } catch {
@@ -919,23 +1033,43 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                 }
                 w.sendClose()
             }
+            guard connectGens[index] == gen else { return }
             connectingEndpoints.remove(index)
+            connectingTasks.removeValue(forKey: index)
             if !closed && autoReconnect && !fatalEndpoints.contains(index) && openSockets[index] == nil {
                 scheduleReconnect(index: index)
             }
         }
     }
 
-    /// Re-checks live sockets, cancels reconnect backoff to reconnect dropped endpoints
-    /// immediately, and retries WebRTC negotiation for peers without an open data channel.
+    /// Re-checks live sockets, cancels backoff and any in-flight connect attempts so
+    /// dropped/stalled endpoints reconnect immediately, and clears fatal pause flags.
     public func wake() async {
         guard !closed else { return }
+        let wasFatal = fatalEndpoints
         fatalEndpoints.removeAll()
+        var hadFatalRoster = false
+        for idx in wasFatal {
+            if endpointRosters.removeValue(forKey: idx) != nil {
+                hadFatalRoster = true
+            }
+            if let s = openSockets.removeValue(forKey: idx) {
+                socketOpenedAt.removeValue(forKey: idx)
+                readerTasks.removeValue(forKey: idx)?.cancel()
+                s.sendClose()
+            }
+        }
+        if hadFatalRoster {
+            feedInput(["type": "roster_update", "peers": unionRoster()])
+        }
         sendPings()
         for (idx, ep) in resolvedEndpoints.enumerated() where openSockets[idx] == nil {
             reconnectTasks.removeValue(forKey: idx)?.cancel()
+            connectingTasks.removeValue(forKey: idx)?.cancel()
+            connectingEndpoints.remove(idx)
+            _ = allocConnectGen(index: idx)
             reconnectAttempts[idx] = 0
-            await attemptReconnectEndpoint(index: idx, ep: ep, roomId: roomId, peerId: peerId)
+            launchConnectEndpoint(index: idx, ep: ep, roomId: roomId, peerId: peerId)
         }
     }
 
@@ -1042,7 +1176,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
     }
 
     private func dispatchCommands(_ cmds: [[String: Any]]) {
-        var toPromote: [String] = []
+        var trustUpdates: [(String, Bool)] = []
         var deferredRtcCalls: [@Sendable () -> Void] = []
 
         for cmd in cmds {
@@ -1074,11 +1208,18 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                 guard let factory = rtcFactory,
                       let remote = cmd["peer_id"] as? String,
                       let label = cmd["channel_label"] as? String else { continue }
+                if let old = peers.removeValue(forKey: remote) {
+                    deferredRtcCalls.append { old.close() }
+                }
+                let pcGen = (peerPcGens[remote] ?? 0) &+ 1
+                peerPcGens[remote] = pcGen
                 let relayOnly = (cmd["relay_only"] as? Bool) ?? true
                 let iceRestart = (cmd["ice_restart"] as? Bool) ?? false
                 let rtcCont = self.rtcInputCont
                 let enqueueRtc: @Sendable ([String: Any]) -> Void = { dict in
-                    if let data = try? encodeJSONFragment(dict) {
+                    var tagged = dict
+                    tagged["pc_gen"] = pcGen
+                    if let data = try? encodeJSONFragment(tagged) {
                         rtcCont.yield(String(decoding: data, as: UTF8.self))
                     }
                 }
@@ -1136,8 +1277,11 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                     deferredRtcCalls.append { a.addIceCandidate(payload) }
                 }
             case "close_peer_connection":
-                if let remote = cmd["peer_id"] as? String, let a = peers.removeValue(forKey: remote) {
-                    deferredRtcCalls.append { a.close() }
+                if let remote = cmd["peer_id"] as? String {
+                    peerPcGens[remote] = (peerPcGens[remote] ?? 0) &+ 1
+                    if let a = peers.removeValue(forKey: remote) {
+                        deferredRtcCalls.append { a.close() }
+                    }
                 }
             case "emit_peer_verified":
                 guard let remote = cmd["peer_id"] as? String else { continue }
@@ -1163,9 +1307,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                 }
                 eventQueue.push(.peerVerified(peerId: remote, identity: fp, publicKeys: pks, delegation: delInfo))
                 refreshPeerTransport(remote)
-                if allowsDirect(remote, fp) {
-                    toPromote.append(remote)
-                }
+                trustUpdates.append((remote, allowsDirect(remote, fp)))
             case "emit_identity_revoked":
                 if let rev = revocations {
                     _ = try? engine.exportRevocationsInto(store: rev.raw)
@@ -1184,6 +1326,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                 eventQueue.push(.selfDelegationInvalid(reason: reason))
             case "emit_peer_left":
                 if let remote = cmd["peer_id"] as? String {
+                    peerPcGens[remote] = (peerPcGens[remote] ?? 0) &+ 1
                     peerTransports.removeValue(forKey: remote)
                     peerFingerprints.removeValue(forKey: remote)
                     eventQueue.push(.peerLeft(peerId: remote))
@@ -1232,8 +1375,8 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         for call in deferredRtcCalls {
             call()
         }
-        for target in toPromote {
-            feedInput(["type": "set_peer_direct_trust", "peer_id": target, "trusted": true])
+        for (target, trusted) in trustUpdates {
+            feedInput(["type": "set_peer_direct_trust", "peer_id": target, "trusted": trusted])
         }
     }
 
@@ -1485,8 +1628,12 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
         readerTasks.removeAll()
         for (_, t) in reconnectTasks { t.cancel() }
         reconnectTasks.removeAll()
+        for (_, t) in connectingTasks { t.cancel() }
+        connectingTasks.removeAll()
+        connectingEndpoints.removeAll()
         for (_, a) in peers { a.close() }
         peers.removeAll()
+        peerPcGens.removeAll()
         for (_, ws) in openSockets {
             try? ws.enqueueText("{\"t\":\"leave\"}")
             ws.sendClose()

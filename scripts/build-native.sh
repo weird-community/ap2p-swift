@@ -43,7 +43,7 @@ for arg in sys.argv[1:]:
     for needle in [b"/" + b"home/", user_tok]:
         if needle and needle in data:
             raise SystemExit(f"FAIL: leaked {needle!r} inside {p}")
-    for m in re.finditer(rb"/" + b"Users/[^\x00\"'\s]{0,80}", data):
+    for m in re.finditer(rb"/" + rb"Users/[^\x00\"'\s]{0,80}", data):
         s = m.group(0)
         if not s.startswith(b"/" + b"Users/runner/"):
             raise SystemExit(f"FAIL: leaked personal path {s!r} inside {p}")
@@ -81,6 +81,7 @@ echo "2) Extracting UniFFI Swift C headers..."
   cargo run --locked --release -p ap2p-ffi --bin uniffi-bindgen -- generate \
       --library "$LIB_DYLIB" \
       --language swift \
+      --no-format \
       --out-dir "$WORK_TMP/swift"
 )
 cp "$WORK_TMP/swift/ap2p_ffiFFI.h" "$WORK_TMP/headers/ap2p_ffiFFI.h"

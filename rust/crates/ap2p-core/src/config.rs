@@ -402,12 +402,13 @@ pub struct RoomLimits {
     pub restart_cooldown_ms: u64,
     pub skey_rotate_frames: u32,
     pub skey_rotate_age_ms: u64,
+    pub dc_open_timeout_ms: u64,
     pub cover_traffic: CoverTrafficConfig,
 }
 
 impl Serialize for RoomLimits {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("RoomLimits", 12)?;
+        let mut s = serializer.serialize_struct("RoomLimits", 13)?;
         s.serialize_field("max_unverified_peers", &self.max_unverified_peers)?;
         s.serialize_field("hello_timeout_ms", &self.hello_timeout_ms)?;
         s.serialize_field("max_direct_peers", &self.max_direct_peers)?;
@@ -419,6 +420,7 @@ impl Serialize for RoomLimits {
         s.serialize_field("restart_cooldown_ms", &self.restart_cooldown_ms)?;
         s.serialize_field("skey_rotate_frames", &self.skey_rotate_frames)?;
         s.serialize_field("skey_rotate_age_ms", &self.skey_rotate_age_ms)?;
+        s.serialize_field("dc_open_timeout_ms", &self.dc_open_timeout_ms)?;
         s.serialize_field("cover_traffic", &self.cover_traffic)?;
         s.end()
     }
@@ -494,6 +496,9 @@ impl<'de> Deserialize<'de> for RoomLimits {
         if let Some(x) = get_u64("skey_rotate_age_ms")? {
             l.skey_rotate_age_ms = x;
         }
+        if let Some(x) = get_u64("dc_open_timeout_ms")? {
+            l.dc_open_timeout_ms = x;
+        }
         if let Some(ct) = o.get("cover_traffic") {
             l.cover_traffic = CoverTrafficConfig::deserialize(ct)
                 .map_err(|_| serde::de::Error::custom("invalid cover_traffic"))?;
@@ -509,6 +514,7 @@ impl RoomLimits {
         self.max_concurrent_assemblies = self.max_concurrent_assemblies.max(1);
         self.max_frame_bytes = self.max_frame_bytes.max(1024);
         self.max_json_depth = self.max_json_depth.clamp(1, 64);
+        self.dc_open_timeout_ms = self.dc_open_timeout_ms.max(1_000);
         self.cover_traffic = self.cover_traffic.sanitized(self.max_frame_bytes);
         self
     }
@@ -528,6 +534,7 @@ impl Default for RoomLimits {
             restart_cooldown_ms: 30_000,
             skey_rotate_frames: 10_000,
             skey_rotate_age_ms: 3_600_000,
+            dc_open_timeout_ms: 10_000,
             cover_traffic: CoverTrafficConfig::default(),
         }
     }

@@ -9,6 +9,36 @@ import Glibc
 #endif
 
 private let kAsyncQueue = DispatchQueue(label: "ap2p.async.io", qos: .userInitiated, attributes: .concurrent)
+private let kConnectTimeoutSeconds = 10
+
+private final class CancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (@Sendable () -> Void)?
+    private var cancelled = false
+
+    func set(_ fn: @escaping @Sendable () -> Void) {
+        let runNow: Bool
+        lock.lock()
+        if cancelled {
+            runNow = true
+        } else {
+            action = fn
+            runNow = false
+        }
+        lock.unlock()
+        if runNow { fn() }
+    }
+
+    func cancel() {
+        let fn: (@Sendable () -> Void)?
+        lock.lock()
+        cancelled = true
+        fn = action
+        action = nil
+        lock.unlock()
+        fn?()
+    }
+}
 
 private final class OnceResume<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
@@ -278,7 +308,7 @@ final class AsyncTcpStream: AsyncByteStream, @unchecked Sendable {
         return closed ? -1 : fd
     }
 
-    static func connectDirect(host: String, port: UInt16, timeoutSeconds: Int = kIoTimeoutSeconds) async throws -> AsyncTcpStream {
+    static func connectDirect(host: String, port: UInt16, timeoutSeconds: Int = kConnectTimeoutSeconds) async throws -> AsyncTcpStream {
         let resolved: [(family: Int32, socktype: Int32, proto: Int32, addr: Data)] = try await withCheckedThrowingContinuation { cont in
             kAsyncQueue.async {
                 var hints = addrinfo()
@@ -311,7 +341,7 @@ final class AsyncTcpStream: AsyncByteStream, @unchecked Sendable {
                 connect(s, raw.bindMemory(to: sockaddr.self).baseAddress, socklen_t(raw.count))
             }
             if cr == 0 {
-                return AsyncTcpStream(fd: s, timeoutSeconds: timeoutSeconds)
+                return AsyncTcpStream(fd: s, timeoutSeconds: kIoTimeoutSeconds)
             }
             if errno != EINPROGRESS {
                 lastErr = errno
@@ -323,37 +353,49 @@ final class AsyncTcpStream: AsyncByteStream, @unchecked Sendable {
                 var soErr: Int32 = 0
                 var len = socklen_t(MemoryLayout<Int32>.size)
                 if getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0 {
-                    return AsyncTcpStream(fd: s, timeoutSeconds: timeoutSeconds)
+                    return AsyncTcpStream(fd: s, timeoutSeconds: kIoTimeoutSeconds)
                 }
                 lastErr = soErr
                 Darwin.close(s)
             } catch {
-                lastErr = ETIMEDOUT
                 Darwin.close(s)
+                if Task.isCancelled {
+                    throw Ap2pError.transport("connect cancelled")
+                }
+                lastErr = ETIMEDOUT
             }
         }
         throw Ap2pError.transport("connect failed to \(host):\(port) (errno \(lastErr))")
     }
 
     private static func waitWritable(fd: Int32, timeoutSeconds: Int) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let box = OnceResume(cont)
-            let q = DispatchQueue(label: "ap2p.tcp.conn.\(UUID().uuidString)")
-            let src = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: q)
-            src.setEventHandler {
-                src.cancel()
-                box.resume(returning: ())
+        let cancelBox = CancelBox()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let box = OnceResume(cont)
+                let q = DispatchQueue(label: "ap2p.tcp.conn.\(UUID().uuidString)")
+                let src = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: q)
+                src.setEventHandler {
+                    src.cancel()
+                    box.resume(returning: ())
+                }
+                src.setCancelHandler {
+                    box.resume(throwing: Ap2pError.transport("connect cancelled"))
+                }
+                cancelBox.set {
+                    src.cancel()
+                    box.resume(throwing: Ap2pError.transport("connect cancelled"))
+                }
+                let timer = DispatchWorkItem {
+                    src.cancel()
+                    box.resume(throwing: Ap2pError.transport("connect timed out"))
+                }
+                box.setTimer(timer)
+                q.asyncAfter(deadline: .now() + .seconds(timeoutSeconds), execute: timer)
+                src.resume()
             }
-            src.setCancelHandler {
-                box.resume(throwing: Ap2pError.transport("connect cancelled"))
-            }
-            let timer = DispatchWorkItem {
-                src.cancel()
-                box.resume(throwing: Ap2pError.transport("connect timed out"))
-            }
-            box.setTimer(timer)
-            q.asyncAfter(deadline: .now() + .seconds(timeoutSeconds), execute: timer)
-            src.resume()
+        } onCancel: {
+            cancelBox.cancel()
         }
     }
 
@@ -683,7 +725,7 @@ final class AsyncNwTlsStream: AsyncByteStream, @unchecked Sendable {
         targetPort: UInt16,
         sniHost: String? = nil,
         proxy: ProxyConfig? = nil,
-        timeoutSeconds: Int = kIoTimeoutSeconds,
+        timeoutSeconds: Int = kConnectTimeoutSeconds,
         pinnedAnchorCerts: [SecCertificate]? = nil
     ) async throws -> AsyncNwTlsStream {
         guard let port = NWEndpoint.Port(rawValue: targetPort) else {
@@ -733,37 +775,41 @@ final class AsyncNwTlsStream: AsyncByteStream, @unchecked Sendable {
         }
         let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: port, using: params)
         let q = DispatchQueue(label: "ap2p.nw.\(UUID().uuidString)")
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let box = OnceResume(cont)
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    box.resume(returning: ())
-                case .waiting(let err):
-                    switch err {
-                    case .tls, .posix(.EAUTH):
+        let cancelBox = CancelBox()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let box = OnceResume(cont)
+                cancelBox.set {
+                    conn.cancel()
+                    box.resume(throwing: Ap2pError.transport("TLS connect cancelled"))
+                }
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        box.resume(returning: ())
+                    case .waiting(let err):
                         conn.cancel()
                         box.resume(throwing: Ap2pError.transport("TLS/proxy connect failed: \(err)"))
+                    case .failed(let err):
+                        box.resume(throwing: Ap2pError.transport("TLS connect failed: \(err)"))
+                    case .cancelled:
+                        box.resume(throwing: Ap2pError.transport("TLS connect cancelled"))
                     default:
                         break
                     }
-                case .failed(let err):
-                    box.resume(throwing: Ap2pError.transport("TLS connect failed: \(err)"))
-                case .cancelled:
-                    box.resume(throwing: Ap2pError.transport("TLS connect cancelled"))
-                default:
-                    break
                 }
+                let timer = DispatchWorkItem {
+                    conn.cancel()
+                    box.resume(throwing: Ap2pError.transport("TLS connect timed out"))
+                }
+                box.setTimer(timer)
+                q.asyncAfter(deadline: .now() + .seconds(timeoutSeconds), execute: timer)
+                conn.start(queue: q)
             }
-            let timer = DispatchWorkItem {
-                conn.cancel()
-                box.resume(throwing: Ap2pError.transport("TLS connect timed out"))
-            }
-            box.setTimer(timer)
-            q.asyncAfter(deadline: .now() + .seconds(timeoutSeconds), execute: timer)
-            conn.start(queue: q)
+        } onCancel: {
+            cancelBox.cancel()
         }
-        return AsyncNwTlsStream(connection: conn, queue: q, timeoutSeconds: timeoutSeconds)
+        return AsyncNwTlsStream(connection: conn, queue: q, timeoutSeconds: kIoTimeoutSeconds)
     }
 
     func writeAll(_ data: Data) async throws {

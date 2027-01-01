@@ -165,26 +165,28 @@ public final class WebRTCPeerAdapter: NSObject, RtcPeerAdapter, @unchecked Senda
     }
 
     public func createOffer() {
+        guard !isClosed() else { return }
         let mandatory: [String: String]? = iceRestart ? [kRTCMediaConstraintsIceRestart: kRTCMediaConstraintsValueTrue] : nil
         let constraints = RTCMediaConstraints(mandatoryConstraints: mandatory, optionalConstraints: nil)
         pc.offer(for: constraints) { [weak self] sdp, _ in
-            guard let self, let sdp else { return }
+            guard let self, !self.isClosed(), let sdp else { return }
             self.pc.setLocalDescription(sdp) { [weak self] err in
-                guard let self, err == nil else { return }
+                guard let self, !self.isClosed(), err == nil else { return }
                 self.callbacks.onLocalOffer(sdp.sdp)
             }
         }
     }
 
     public func createAnswer(remoteSdp: String) {
+        guard !isClosed() else { return }
         let remote = RTCSessionDescription(type: .offer, sdp: remoteSdp)
         pc.setRemoteDescription(remote) { [weak self] err in
-            guard let self, err == nil else { return }
+            guard let self, !self.isClosed(), err == nil else { return }
             let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
             self.pc.answer(for: constraints) { [weak self] sdp, _ in
-                guard let self, let sdp else { return }
+                guard let self, !self.isClosed(), let sdp else { return }
                 self.pc.setLocalDescription(sdp) { [weak self] err in
-                    guard let self, err == nil else { return }
+                    guard let self, !self.isClosed(), err == nil else { return }
                     self.callbacks.onLocalAnswer(sdp.sdp)
                 }
             }
@@ -237,12 +239,14 @@ public final class WebRTCPeerAdapter: NSObject, RtcPeerAdapter, @unchecked Senda
     public func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
 
     public func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
+        guard !isClosed() else { return }
         if newState == .complete {
             callbacks.onLocalIceCandidate(nil)
         }
     }
 
     public func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
+        guard !isClosed() else { return }
         callbacks.onLocalIceCandidate(
             IceCandidatePayload(
                 candidate: candidate.sdp,

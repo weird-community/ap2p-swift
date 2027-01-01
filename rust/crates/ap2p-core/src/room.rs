@@ -346,7 +346,11 @@ struct PeerState {
     direct_reassembler: ChunkReassembler,
     dc_open: bool,
     dc_created_relay_only: Option<bool>,
+    pc_answered_offer: bool,
     trusted_direct: bool,
+    direct_trust_resolved: bool,
+    rtc_neg_id: u64,
+    dc_negotiation_started_ms: Option<u64>,
     restart_attempt: usize,
     next_retry_at_ms: Option<u64>,
     last_restart_ask_ms: Option<u64>,
@@ -1008,6 +1012,9 @@ impl RoomEngine {
     }
 
     fn peer_can_attempt_webrtc(&self, peer_id: &str) -> bool {
+        if !self.peers.get(peer_id).is_some_and(|p| p.verified) {
+            return false;
+        }
         match self.ip_privacy {
             IpPrivacy::WsOnly => false,
             IpPrivacy::TurnOnly => self.has_turn_servers,
@@ -1761,7 +1768,12 @@ impl RoomEngine {
         compute_group_safety_number(&self.cfg, &self.room_id, &commits).ok()
     }
 
-    fn maybe_initiate_webrtc(&mut self, peer_id: &str, cmds: &mut Vec<RoomCommand>) {
+    fn maybe_initiate_webrtc(
+        &mut self,
+        peer_id: &str,
+        now_ms: u64,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
         if !self.peer_can_attempt_webrtc(peer_id) {
             return;
         }
@@ -1783,7 +1795,12 @@ impl RoomEngine {
         if !peer.verified || peer.dc_open || peer.dc_created_relay_only.is_some() {
             return;
         }
+        if is_offerer {
+            peer.rtc_neg_id = peer.rtc_neg_id.wrapping_add(1).max(1);
+        }
         peer.dc_created_relay_only = Some(relay_only);
+        peer.pc_answered_offer = false;
+        peer.dc_negotiation_started_ms = Some(now_ms);
         cmds.push(RoomCommand::CreatePeerConnection {
             peer_id: peer_id.to_string(),
             channel_label: self.cfg.channel_label().to_string(),
@@ -2731,7 +2748,11 @@ impl RoomEngine {
                             ),
                             dc_open: false,
                             dc_created_relay_only: None,
+                            pc_answered_offer: false,
                             trusted_direct: false,
+                            direct_trust_resolved: false,
+                            rtc_neg_id: 0,
+                            dc_negotiation_started_ms: None,
                             restart_attempt: 0,
                             next_retry_at_ms: None,
                             last_restart_ask_ms: None,
@@ -2946,7 +2967,14 @@ impl RoomEngine {
                             {
                                 let _ = self.ensure_dskey_for_peer(&from, now_ms, rng, &mut cmds);
                             }
-                            self.maybe_initiate_webrtc(&from, &mut cmds);
+                            if self.ip_privacy != IpPrivacy::TrustedDirect
+                                || self
+                                    .peers
+                                    .get(&from)
+                                    .is_some_and(|p| p.direct_trust_resolved)
+                            {
+                                self.maybe_initiate_webrtc(&from, now_ms, &mut cmds);
+                            }
                             self.drain_pending_outbound(now_ms, rng, &mut cmds);
                         }
                         "skey" => {
@@ -3292,14 +3320,27 @@ impl RoomEngine {
                             else {
                                 return cmds;
                             };
+                            let offer_neg_id = val.get("neg_id").and_then(Value::as_u64);
                             let relay_only = !allow_direct;
                             let peer = self.peers.get_mut(&from).expect("exists");
-                            if peer.dc_created_relay_only != Some(relay_only) {
-                                if peer.dc_created_relay_only.is_some() {
+                            let need_new_pc = if let Some(nid) = offer_neg_id {
+                                if nid == 0 || nid <= peer.rtc_neg_id {
+                                    return cmds;
+                                }
+                                let need = peer.dc_created_relay_only != Some(relay_only)
+                                    || peer.pc_answered_offer;
+                                peer.rtc_neg_id = nid;
+                                need
+                            } else {
+                                peer.dc_created_relay_only != Some(relay_only)
+                            };
+                            if need_new_pc {
+                                if peer.dc_created_relay_only.is_some() || peer.dc_open {
                                     cmds.push(RoomCommand::ClosePeerConnection {
                                         peer_id: from.clone(),
                                     });
                                 }
+                                peer.dc_open = false;
                                 peer.dc_created_relay_only = Some(relay_only);
                                 cmds.push(RoomCommand::CreatePeerConnection {
                                     peer_id: from.clone(),
@@ -3308,6 +3349,8 @@ impl RoomEngine {
                                     ice_restart: false,
                                 });
                             }
+                            peer.pc_answered_offer = true;
+                            peer.dc_negotiation_started_ms = Some(now_ms);
                             cmds.push(RoomCommand::CreateAnswer {
                                 peer_id: from,
                                 remote_sdp: clean_sdp,
@@ -3325,6 +3368,18 @@ impl RoomEngine {
                             else {
                                 return cmds;
                             };
+                            let ans_neg_id = val.get("neg_id").and_then(Value::as_u64);
+                            let Some(peer) = self.peers.get(&from) else {
+                                return cmds;
+                            };
+                            if peer.dc_created_relay_only.is_none() || peer.dc_open {
+                                return cmds;
+                            }
+                            if let Some(nid) = ans_neg_id {
+                                if nid != peer.rtc_neg_id {
+                                    return cmds;
+                                }
+                            }
                             cmds.push(RoomCommand::SetRemoteAnswer {
                                 peer_id: from,
                                 remote_sdp: clean_sdp,
@@ -3333,6 +3388,18 @@ impl RoomEngine {
                         "ice" => {
                             if !self.peer_can_attempt_webrtc(&from) {
                                 return cmds;
+                            }
+                            let ice_neg_id = val.get("neg_id").and_then(Value::as_u64);
+                            let Some(peer) = self.peers.get(&from) else {
+                                return cmds;
+                            };
+                            if peer.dc_created_relay_only.is_none() {
+                                return cmds;
+                            }
+                            if let Some(nid) = ice_neg_id {
+                                if peer.rtc_neg_id > 0 && nid != peer.rtc_neg_id {
+                                    return cmds;
+                                }
                             }
                             let allow_direct = self.peer_allow_direct(&from);
                             let cand = match val.get("candidate") {
@@ -3382,31 +3449,59 @@ impl RoomEngine {
                             });
                         }
                         "restart" => {
+                            if !was_verified {
+                                return cmds;
+                            }
                             let ask = val.get("ask").and_then(Value::as_bool).unwrap_or(false);
                             let is_offerer = self.is_offerer(&from);
                             if ask && is_offerer {
-                                let Some(last_opt) =
-                                    self.peers.get(&from).map(|p| p.last_restart_ask_ms)
-                                else {
+                                let asked_relay = val.get("relay_only").and_then(Value::as_bool);
+                                let desired_relay = !self.peer_allow_direct(&from);
+                                let (cur_relay, last_opt, dc_open, pc_answered_offer) = {
+                                    let Some(p) = self.peers.get(&from) else {
+                                        return cmds;
+                                    };
+                                    (
+                                        p.dc_created_relay_only,
+                                        p.last_restart_ask_ms,
+                                        p.dc_open,
+                                        p.pc_answered_offer,
+                                    )
+                                };
+                                // Ignore redundant restart asks only when the offerer already has
+                                // a fresh, unanswered negotiation on the matching policy.
+                                if asked_relay.is_some()
+                                    && cur_relay == Some(desired_relay)
+                                    && !dc_open
+                                    && !pc_answered_offer
+                                {
                                     return cmds;
+                                }
+                                let cooldown = if asked_relay.is_some() && cur_relay != Some(desired_relay) {
+                                    1_000
+                                } else {
+                                    self.limits.restart_cooldown_ms
                                 };
                                 let allowed = match last_opt {
                                     None => true,
-                                    Some(last) => {
-                                        now_ms.saturating_sub(last)
-                                            >= self.limits.restart_cooldown_ms
-                                    }
+                                    Some(last) => now_ms.saturating_sub(last) >= cooldown,
                                 };
                                 if allowed {
                                     let peer = self.peers.get_mut(&from).expect("exists");
+                                    let had_pc = peer.dc_created_relay_only.is_some() || peer.dc_open;
                                     peer.last_restart_ask_ms = Some(now_ms);
                                     peer.restart_attempt = 0;
                                     peer.next_retry_at_ms = None;
+                                    peer.dc_open = false;
                                     peer.dc_created_relay_only = None;
-                                    cmds.push(RoomCommand::ClosePeerConnection {
-                                        peer_id: from.clone(),
-                                    });
-                                    self.maybe_initiate_webrtc(&from, &mut cmds);
+                                    peer.pc_answered_offer = false;
+                                    peer.dc_negotiation_started_ms = None;
+                                    if had_pc {
+                                        cmds.push(RoomCommand::ClosePeerConnection {
+                                            peer_id: from.clone(),
+                                        });
+                                    }
+                                    self.maybe_initiate_webrtc(&from, now_ms, &mut cmds);
                                 }
                             }
                         }
@@ -3610,6 +3705,7 @@ impl RoomEngine {
             RoomInput::DcOpen { peer_id } => {
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     peer.dc_open = true;
+                    peer.dc_negotiation_started_ms = None;
                     peer.restart_attempt = 0;
                     peer.next_retry_at_ms = None;
                 }
@@ -3620,6 +3716,8 @@ impl RoomEngine {
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     peer.dc_open = false;
                     peer.dc_created_relay_only = None;
+                    peer.pc_answered_offer = false;
+                    peer.dc_negotiation_started_ms = None;
                     if is_offerer && peer.restart_attempt < RESTART_LADDER_MS.len() {
                         peer.next_retry_at_ms =
                             Some(now_ms + RESTART_LADDER_MS[peer.restart_attempt]);
@@ -3650,28 +3748,48 @@ impl RoomEngine {
             }
 
             RoomInput::LocalOffer { peer_id, sdp } => {
-                if !self.peer_can_attempt_webrtc(&peer_id) {
+                if !self.is_offerer(&peer_id) || !self.peer_can_attempt_webrtc(&peer_id) {
                     return cmds;
                 }
+                let Some(neg_id) = self
+                    .peers
+                    .get(&peer_id)
+                    .filter(|p| p.dc_created_relay_only.is_some())
+                    .map(|p| p.rtc_neg_id)
+                else {
+                    return cmds;
+                };
                 let allow_direct = self.peer_allow_direct(&peer_id);
                 let Some(clean_sdp) = sanitize_and_validate_sdp(&sdp, allow_direct) else {
                     return cmds;
                 };
-                let inner = json!({ "kind": "offer", "sdp": clean_sdp }).to_string();
+                let inner = json!({ "kind": "offer", "sdp": clean_sdp, "neg_id": neg_id }).to_string();
                 if let Some(cmd) = self.seal_control_to(&peer_id, &inner) {
                     cmds.push(cmd);
                 }
             }
 
             RoomInput::LocalAnswer { peer_id, sdp } => {
-                if !self.peer_can_attempt_webrtc(&peer_id) {
+                if self.is_offerer(&peer_id) || !self.peer_can_attempt_webrtc(&peer_id) {
                     return cmds;
                 }
+                let Some(neg_id) = self
+                    .peers
+                    .get(&peer_id)
+                    .filter(|p| p.dc_created_relay_only.is_some())
+                    .map(|p| p.rtc_neg_id)
+                else {
+                    return cmds;
+                };
                 let allow_direct = self.peer_allow_direct(&peer_id);
                 let Some(clean_sdp) = sanitize_and_validate_sdp(&sdp, allow_direct) else {
                     return cmds;
                 };
-                let inner = json!({ "kind": "answer", "sdp": clean_sdp }).to_string();
+                let inner = if neg_id > 0 {
+                    json!({ "kind": "answer", "sdp": clean_sdp, "neg_id": neg_id }).to_string()
+                } else {
+                    json!({ "kind": "answer", "sdp": clean_sdp }).to_string()
+                };
                 if let Some(cmd) = self.seal_control_to(&peer_id, &inner) {
                     cmds.push(cmd);
                 }
@@ -3686,6 +3804,14 @@ impl RoomEngine {
                 if !self.peer_can_attempt_webrtc(&peer_id) {
                     return cmds;
                 }
+                let Some(neg_id) = self
+                    .peers
+                    .get(&peer_id)
+                    .filter(|p| p.dc_created_relay_only.is_some())
+                    .map(|p| p.rtc_neg_id)
+                else {
+                    return cmds;
+                };
                 let allow_direct = self.peer_allow_direct(&peer_id);
                 let filtered = match candidate {
                     Some(c) => match scrub_ice_candidate(&c, allow_direct) {
@@ -3694,13 +3820,16 @@ impl RoomEngine {
                     },
                     None => Value::Null,
                 };
-                let inner = json!({
+                let mut msg = json!({
                     "kind": "ice",
                     "candidate": filtered,
                     "sdpMid": sdp_mid,
                     "sdpMLineIndex": sdp_mline_index,
-                })
-                .to_string();
+                });
+                if neg_id > 0 {
+                    msg["neg_id"] = json!(neg_id);
+                }
+                let inner = msg.to_string();
                 if let Some(cmd) = self.seal_control_to(&peer_id, &inner) {
                     cmds.push(cmd);
                 }
@@ -3776,50 +3905,61 @@ impl RoomEngine {
             }
 
             RoomInput::SetPeerDirectTrust { peer_id, trusted } => {
-                let changed = {
+                let (was_resolved, changed, verified) = {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {
                         return cmds;
                     };
-                    if peer.trusted_direct == trusted {
-                        false
-                    } else {
-                        peer.trusted_direct = trusted;
-                        true
-                    }
+                    let wr = peer.direct_trust_resolved;
+                    peer.direct_trust_resolved = true;
+                    let ch = peer.trusted_direct != trusted;
+                    peer.trusted_direct = trusted;
+                    (wr, ch, peer.verified)
                 };
-                if !changed {
+                if !changed && was_resolved {
                     return cmds;
                 }
                 let allow_direct = self.peer_allow_direct(&peer_id);
-                cmds.push(RoomCommand::EmitDirectPolicyChanged {
-                    peer_id: peer_id.clone(),
-                    allow_direct,
-                });
-                if self.ip_privacy == IpPrivacy::TrustedDirect
-                    && self.peers.get(&peer_id).is_some_and(|p| p.verified)
-                {
+                if changed {
+                    cmds.push(RoomCommand::EmitDirectPolicyChanged {
+                        peer_id: peer_id.clone(),
+                        allow_direct,
+                    });
+                }
+                if self.ip_privacy == IpPrivacy::TrustedDirect && verified {
                     let desired_relay_only = !allow_direct;
-                    if self
+                    let (had_pc, cur_relay) = self
                         .peers
                         .get(&peer_id)
-                        .is_some_and(|p| p.dc_created_relay_only != Some(desired_relay_only))
-                    {
-                        let is_offerer = self.is_offerer(&peer_id);
+                        .map(|p| (p.dc_created_relay_only.is_some() || p.dc_open, p.dc_created_relay_only))
+                        .unwrap_or((false, None));
+                    let is_offerer = self.is_offerer(&peer_id);
+                    if had_pc && cur_relay != Some(desired_relay_only) {
                         let peer = self.peers.get_mut(&peer_id).expect("exists");
-                        if peer.dc_created_relay_only.is_some() || peer.dc_open {
-                            cmds.push(RoomCommand::ClosePeerConnection {
-                                peer_id: peer_id.clone(),
-                            });
-                        }
+                        cmds.push(RoomCommand::ClosePeerConnection {
+                            peer_id: peer_id.clone(),
+                        });
                         peer.dc_open = false;
                         peer.dc_created_relay_only = None;
+                        peer.pc_answered_offer = false;
+                        peer.dc_negotiation_started_ms = None;
+                        peer.restart_attempt = 0;
+                        peer.next_retry_at_ms = None;
                         if is_offerer {
-                            self.maybe_initiate_webrtc(&peer_id, &mut cmds);
-                        } else if let Some(cmd) =
-                            self.seal_control_to(&peer_id, r#"{"kind":"restart","ask":true}"#)
-                        {
-                            cmds.push(cmd);
+                            self.maybe_initiate_webrtc(&peer_id, now_ms, &mut cmds);
+                        } else {
+                            let ask = json!({
+                                "kind": "restart",
+                                "ask": true,
+                                "relay_only": desired_relay_only,
+                            })
+                            .to_string();
+                            if let Some(cmd) = self.seal_control_to(&peer_id, &ask) {
+                                cmds.push(cmd);
+                            }
+                            self.maybe_initiate_webrtc(&peer_id, now_ms, &mut cmds);
                         }
+                    } else if !had_pc {
+                        self.maybe_initiate_webrtc(&peer_id, now_ms, &mut cmds);
                     }
                 }
             }
@@ -3829,7 +3969,7 @@ impl RoomEngine {
                 if available {
                     let peer_ids: Vec<String> = self.verified_peers();
                     for id in peer_ids {
-                        self.maybe_initiate_webrtc(&id, &mut cmds);
+                        self.maybe_initiate_webrtc(&id, now_ms, &mut cmds);
                     }
                 }
             }
@@ -3870,6 +4010,45 @@ impl RoomEngine {
                             reason,
                         });
                     }
+                    let unresolved_direct = self.ip_privacy == IpPrivacy::TrustedDirect
+                        && self
+                            .peers
+                            .get(&id)
+                            .is_some_and(|p| p.verified && !p.direct_trust_resolved);
+                    if unresolved_direct {
+                        if let Some(p) = self.peers.get_mut(&id) {
+                            p.direct_trust_resolved = true;
+                        }
+                        self.maybe_initiate_webrtc(&id, now_ms, &mut cmds);
+                    }
+                    let dc_timed_out = self.peers.get(&id).is_some_and(|p| {
+                        !p.dc_open
+                            && p.dc_created_relay_only.is_some()
+                            && p.dc_negotiation_started_ms.is_some_and(|started| {
+                                now_ms.saturating_sub(started) >= self.limits.dc_open_timeout_ms
+                            })
+                    });
+                    if dc_timed_out {
+                        let is_offerer = self.is_offerer(&id);
+                        cmds.push(RoomCommand::ClosePeerConnection {
+                            peer_id: id.clone(),
+                        });
+                        if let Some(p) = self.peers.get_mut(&id) {
+                            p.dc_created_relay_only = None;
+                            p.pc_answered_offer = false;
+                            p.dc_negotiation_started_ms = None;
+                            if is_offerer {
+                                if p.restart_attempt == 0 {
+                                    p.restart_attempt = 1;
+                                    p.next_retry_at_ms = Some(now_ms);
+                                } else if p.restart_attempt < RESTART_LADDER_MS.len() {
+                                    p.next_retry_at_ms =
+                                        Some(now_ms + RESTART_LADDER_MS[p.restart_attempt]);
+                                    p.restart_attempt += 1;
+                                }
+                            }
+                        }
+                    }
                     let due = self
                         .peers
                         .get(&id)
@@ -3879,7 +4058,7 @@ impl RoomEngine {
                         if let Some(p) = self.peers.get_mut(&id) {
                             p.next_retry_at_ms = None;
                         }
-                        self.maybe_initiate_webrtc(&id, &mut cmds);
+                        self.maybe_initiate_webrtc(&id, now_ms, &mut cmds);
                     }
                 }
 

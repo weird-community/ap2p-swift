@@ -16,8 +16,8 @@ let ffiTarget: Target = useLocalXCFramework
     )
     : .binaryTarget(
         name: "ap2p_ffiFFI",
-        url: "https://github.com/weird-community/ap2p-swift/releases/download/v0.1.0/ap2p_ffi.xcframework.zip",
-        checksum: "1f31b682eee8f3d143152f0ad80b766e9294abcf4166ca55f2bd2aadc2a26cb9"
+        url: "https://github.com/weird-community/ap2p-swift/releases/download/v0.1.1/ap2p_ffi.xcframework.zip",
+        checksum: "b3ba57157c96eb35be1cd656ca5a44b3268328473e1aac7aee783749a27526fa"
     )
 
 var targets: [Target] = [
@@ -55,6 +55,9 @@ if !skipWebRTC {
             ]
         )
     )
+    if let testIdx = targets.firstIndex(where: { $0.name == "Ap2pTests" }) {
+        targets[testIdx].dependencies.append("Ap2pWebRTC")
+    }
 }
 
 let package = Package(
