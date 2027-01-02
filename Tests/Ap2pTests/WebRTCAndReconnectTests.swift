@@ -840,5 +840,250 @@ final class WebRTCAndReconnectTests: XCTestCase {
             await rB.close()
         }
     }
+
+    func testDirectTrustWithdrawAndRegrantEmitsTransportEventsBothRoles() async throws {
+        let relay = try SimpleRelay()
+        defer { relay.stop() }
+        let cfg = try NamespaceConfig(namespace: "org.example.trust-events-rtc/v1")
+
+        for xIsOfferer in [true, false] {
+            let sec = try RoomSecret.generate()
+            let idX = xIsOfferer ? "0000000000000000000000000000001a" : "0000000000000000000000000000002b"
+            let idY = xIsOfferer ? "0000000000000000000000000000002b" : "0000000000000000000000000000001a"
+            let factory = makeWebRTCRtcFactory(iceServers: { [] })
+
+            let (rX, sX) = try await Room.connect(RoomOptions(
+                wsUrl: relay.wsUrl,
+                config: cfg,
+                secret: sec,
+                peerId: idX,
+                ipPrivacy: .trustedDirect,
+                hasTurnServers: false,
+                allowCleartext: true,
+                rtcFactory: factory,
+                allowsDirect: { _, _ in true }
+            ))
+            let (rY, sY) = try await Room.connect(RoomOptions(
+                wsUrl: relay.wsUrl,
+                config: cfg,
+                secret: sec,
+                peerId: idY,
+                ipPrivacy: .trustedDirect,
+                hasTurnServers: false,
+                allowCleartext: true,
+                rtcFactory: factory,
+                allowsDirect: { _, _ in true }
+            ))
+
+            let xInitSig = await nextEvent(sX, timeoutSeconds: 8.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .signaling }
+                return false
+            }
+            XCTAssertNotNil(xInitSig, "xIsOfferer=\(xIsOfferer): X missing initial signaling event")
+            let xInitDir = await nextEvent(sX, timeoutSeconds: 8.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .directRtc }
+                return false
+            }
+            XCTAssertNotNil(xInitDir, "xIsOfferer=\(xIsOfferer): X missing initial directRtc event")
+            let yInitSig = await nextEvent(sY, timeoutSeconds: 8.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .signaling }
+                return false
+            }
+            XCTAssertNotNil(yInitSig, "xIsOfferer=\(xIsOfferer): Y missing initial signaling event")
+            let yInitDir = await nextEvent(sY, timeoutSeconds: 8.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .directRtc }
+                return false
+            }
+            XCTAssertNotNil(yInitDir, "xIsOfferer=\(xIsOfferer): Y missing initial directRtc event")
+
+            // Withdraw direct trust on X -> both sides must emit .signaling and report .signaling.
+            await rX.setPeerDirectTrust(peerId: idY, trusted: false)
+            let xDownSig = await nextEvent(sX, timeoutSeconds: 5.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .signaling }
+                return false
+            }
+            XCTAssertNotNil(xDownSig, "xIsOfferer=\(xIsOfferer): X missing signaling event on trust withdraw")
+            let yDownSig = await nextEvent(sY, timeoutSeconds: 5.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .signaling }
+                return false
+            }
+            XCTAssertNotNil(yDownSig, "xIsOfferer=\(xIsOfferer): Y missing signaling event on trust withdraw")
+            let txDown = await rX.peerTransport(peerId: idY)
+            let tyDown = await rY.peerTransport(peerId: idX)
+            XCTAssertEqual(txDown, .signaling)
+            XCTAssertEqual(tyDown, .signaling)
+
+            // Wait past restart cooldown window, then re-grant trust on X -> both sides emit .directRtc.
+            try await Task.sleep(nanoseconds: 700_000_000)
+            await rX.setPeerDirectTrust(peerId: idY, trusted: true)
+            let xUpDir = await nextEvent(sX, timeoutSeconds: 8.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .directRtc }
+                return false
+            }
+            XCTAssertNotNil(xUpDir, "xIsOfferer=\(xIsOfferer): X missing directRtc event on trust regrant")
+            let yUpDir = await nextEvent(sY, timeoutSeconds: 8.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .directRtc }
+                return false
+            }
+            XCTAssertNotNil(yUpDir, "xIsOfferer=\(xIsOfferer): Y missing directRtc event on trust regrant")
+            let txUp = await rX.peerTransport(peerId: idY)
+            let tyUp = await rY.peerTransport(peerId: idX)
+            XCTAssertEqual(txUp, .directRtc)
+            XCTAssertEqual(tyUp, .directRtc)
+
+            try await rX.sendJson(["retrust": xIsOfferer])
+            let gotRetrust = await nextEvent(sY, timeoutSeconds: 4.0) {
+                if case .message(_, let json) = $0 { return json.contains("retrust") }
+                return false
+            }
+            XCTAssertNotNil(gotRetrust)
+            await rX.close()
+            await rY.close()
+        }
+    }
 #endif
+
+    func testDirectTrustWithdrawAndRegrantMockBothRoles() async throws {
+        let offerSdp = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+        let ansSdp = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+
+        final class MockRtc: RtcPeerAdapter, @unchecked Sendable {
+            let cb: RtcCallbacks
+            let offerSdp: String
+            let ansSdp: String
+            let lock = NSLock()
+            var closed = false
+            weak var paired: MockRtc?
+            weak var hub: MockHub?
+            let owner: String
+            let remote: String
+
+            init(owner: String, remote: String, hub: MockHub, offerSdp: String, ansSdp: String, cb: RtcCallbacks) {
+                self.owner = owner; self.remote = remote; self.hub = hub
+                self.offerSdp = offerSdp; self.ansSdp = ansSdp; self.cb = cb
+                hub.set(owner: owner, remote: remote, adapter: self)
+            }
+            func createOffer() { cb.onLocalOffer(offerSdp) }
+            func createAnswer(remoteSdp: String) {
+                let peer = hub?.pair(owner: owner, remote: remote, adapter: self)
+                cb.onLocalAnswer(ansSdp)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { [weak self, weak peer] in
+                    guard let self else { return }
+                    self.lock.lock(); let c = self.closed; self.lock.unlock()
+                    guard !c else { return }
+                    self.cb.onDcOpen()
+                    if let peer { self.hub?.openIfCurrent(owner: self.remote, remote: self.owner, expected: peer) }
+                }
+            }
+            func setRemoteAnswer(remoteSdp: String) {}
+            func addIceCandidate(_ candidate: IceCandidatePayload?) {}
+            func sendText(_ text: String) {}
+            func sendBinary(_ data: Data) {}
+            func close() {
+                lock.lock(); let was = closed; closed = true; let peer = paired; paired = nil; lock.unlock()
+                if !was { hub?.removeAndNotifyPeer(owner: owner, remote: remote, adapter: self, paired: peer) }
+            }
+        }
+        final class MockHub: @unchecked Sendable {
+            let lock = NSLock()
+            var map: [String: MockRtc] = [:]
+            func set(owner: String, remote: String, adapter: MockRtc) {
+                lock.lock(); map["\(owner)->\(remote)"] = adapter; lock.unlock()
+            }
+            func pair(owner: String, remote: String, adapter: MockRtc) -> MockRtc? {
+                lock.lock(); let peer = map["\(remote)->\(owner)"]; lock.unlock()
+                guard let peer else { return nil }
+                peer.lock.lock(); let pc = peer.closed; peer.lock.unlock()
+                guard !pc else { return nil }
+                adapter.lock.lock(); adapter.paired = peer; adapter.lock.unlock()
+                peer.lock.lock(); peer.paired = adapter; peer.lock.unlock()
+                return peer
+            }
+            func removeAndNotifyPeer(owner: String, remote: String, adapter: MockRtc, paired: MockRtc?) {
+                lock.lock()
+                if map["\(owner)->\(remote)"] === adapter { map.removeValue(forKey: "\(owner)->\(remote)") }
+                lock.unlock()
+                guard let peer = paired else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.005) { [weak self, weak peer] in
+                    guard let self, let peer else { return }
+                    self.lock.lock()
+                    let stillCurrent = self.map["\(remote)->\(owner)"] === peer
+                    self.lock.unlock()
+                    guard stillCurrent else { return }
+                    peer.lock.lock(); let c = peer.closed; peer.lock.unlock()
+                    if !c { peer.cb.onDcClosed() }
+                }
+            }
+            func openIfCurrent(owner: String, remote: String, expected: MockRtc) {
+                lock.lock(); let stillCurrent = map["\(owner)->\(remote)"] === expected; lock.unlock()
+                guard stillCurrent else { return }
+                expected.lock.lock(); let c = expected.closed; expected.lock.unlock()
+                if !c { expected.cb.onDcOpen() }
+            }
+        }
+
+        let relay = try SimpleRelay()
+        defer { relay.stop() }
+        let cfg = try NamespaceConfig(namespace: "org.example.trust-events-mock/v1")
+
+        for xIsOfferer in [true, false] {
+            let hub = MockHub()
+            let sec = try RoomSecret.generate()
+            let idX = xIsOfferer ? "0000000000000000000000000000001a" : "0000000000000000000000000000002b"
+            let idY = xIsOfferer ? "0000000000000000000000000000002b" : "0000000000000000000000000000001a"
+            let mk: (String) -> RtcFactory = { owner in
+                { remote, _, _, _, cb in MockRtc(owner: owner, remote: remote, hub: hub, offerSdp: offerSdp, ansSdp: ansSdp, cb: cb) }
+            }
+            let (rX, sX) = try await Room.connect(RoomOptions(
+                wsUrl: relay.wsUrl, config: cfg, secret: sec, peerId: idX,
+                ipPrivacy: .trustedDirect, hasTurnServers: false, allowCleartext: true,
+                rtcFactory: mk(idX), allowsDirect: { _, _ in true }
+            ))
+            let (rY, sY) = try await Room.connect(RoomOptions(
+                wsUrl: relay.wsUrl, config: cfg, secret: sec, peerId: idY,
+                ipPrivacy: .trustedDirect, hasTurnServers: false, allowCleartext: true,
+                rtcFactory: mk(idY), allowsDirect: { _, _ in true }
+            ))
+
+            let mx1 = await nextEvent(sX, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .signaling }; return false
+            }
+            XCTAssertNotNil(mx1)
+            let mx2 = await nextEvent(sX, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .directRtc }; return false
+            }
+            XCTAssertNotNil(mx2)
+            let my1 = await nextEvent(sY, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .signaling }; return false
+            }
+            XCTAssertNotNil(my1)
+            let my2 = await nextEvent(sY, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .directRtc }; return false
+            }
+            XCTAssertNotNil(my2)
+
+            await rX.setPeerDirectTrust(peerId: idY, trusted: false)
+            let mx3 = await nextEvent(sX, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .signaling }; return false
+            }
+            XCTAssertNotNil(mx3)
+            let my3 = await nextEvent(sY, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .signaling }; return false
+            }
+            XCTAssertNotNil(my3)
+
+            try await Task.sleep(nanoseconds: 700_000_000)
+            await rX.setPeerDirectTrust(peerId: idY, trusted: true)
+            let mx4 = await nextEvent(sX, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idY && t == .directRtc }; return false
+            }
+            XCTAssertNotNil(mx4)
+            let my4 = await nextEvent(sY, timeoutSeconds: 4.0) {
+                if case .peerTransportChanged(let p, let t) = $0 { return p == idX && t == .directRtc }; return false
+            }
+            XCTAssertNotNil(my4)
+            await rX.close()
+            await rY.close()
+        }
+    }
 }

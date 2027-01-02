@@ -1282,6 +1282,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
                     if let a = peers.removeValue(forKey: remote) {
                         deferredRtcCalls.append { a.close() }
                     }
+                    refreshPeerTransport(remote)
                 }
             case "emit_peer_verified":
                 guard let remote = cmd["peer_id"] as? String else { continue }
@@ -1352,6 +1353,7 @@ public actor Room: CustomStringConvertible, CustomDebugStringConvertible, Custom
             case "emit_direct_policy_changed":
                 if let remote = cmd["peer_id"] as? String, let allow = cmd["allow_direct"] as? Bool {
                     eventQueue.push(.directPolicyChanged(peerId: remote, allowDirect: allow))
+                    refreshPeerTransport(remote)
                 }
             case "emit_media_epoch_changed":
                 if let remote = cmd["peer_id"] as? String,

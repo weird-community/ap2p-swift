@@ -350,10 +350,12 @@ struct PeerState {
     trusted_direct: bool,
     direct_trust_resolved: bool,
     rtc_neg_id: u64,
+    dropped_offer_neg_id: u64,
     dc_negotiation_started_ms: Option<u64>,
     restart_attempt: usize,
     next_retry_at_ms: Option<u64>,
     last_restart_ask_ms: Option<u64>,
+    last_fast_restart_ms: Option<u64>,
 }
 
 enum QueuedOutbound {
@@ -1814,6 +1816,46 @@ impl RoomEngine {
         }
     }
 
+    fn emit_restart_ask(
+        &mut self,
+        peer_id: &str,
+        desired_relay_only: bool,
+        take_dropped: bool,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        let (ans_neg_id, dropped_neg_id) = self
+            .peers
+            .get(peer_id)
+            .map(|p| {
+                (
+                    p.rtc_neg_id,
+                    if take_dropped {
+                        p.dropped_offer_neg_id
+                    } else {
+                        0
+                    },
+                )
+            })
+            .unwrap_or((0, 0));
+        let mut ask_obj = json!({
+            "kind": "restart",
+            "ask": true,
+            "relay_only": desired_relay_only,
+            "ans_neg_id": ans_neg_id,
+        });
+        if dropped_neg_id > 0 {
+            ask_obj["dropped_neg_id"] = json!(dropped_neg_id);
+        }
+        if let Some(cmd) = self.seal_control_to(peer_id, &ask_obj.to_string()) {
+            if take_dropped && dropped_neg_id > 0 {
+                if let Some(p) = self.peers.get_mut(peer_id) {
+                    p.dropped_offer_neg_id = 0;
+                }
+            }
+            cmds.push(cmd);
+        }
+    }
+
     fn ensure_skey_for_send(
         &mut self,
         now_ms: u64,
@@ -2752,10 +2794,12 @@ impl RoomEngine {
                             trusted_direct: false,
                             direct_trust_resolved: false,
                             rtc_neg_id: 0,
+                            dropped_offer_neg_id: 0,
                             dc_negotiation_started_ms: None,
                             restart_attempt: 0,
                             next_retry_at_ms: None,
                             last_restart_ask_ms: None,
+                            last_fast_restart_ms: None,
                         },
                     );
                     let hello = self.build_hello_json();
@@ -3295,7 +3339,19 @@ impl RoomEngine {
                             }
                         }
                         "offer" => {
-                            if !self.peer_can_attempt_webrtc(&from) || self.is_offerer(&from) {
+                            if self.is_offerer(&from) {
+                                return cmds;
+                            }
+                            let offer_neg_id = val.get("neg_id").and_then(Value::as_u64);
+                            if !self.peer_can_attempt_webrtc(&from) {
+                                if let Some(nid) = offer_neg_id.filter(|&n| n > 0) {
+                                    if let Some(p) = self.peers.get_mut(&from) {
+                                        if nid > p.rtc_neg_id {
+                                            p.dropped_offer_neg_id =
+                                                p.dropped_offer_neg_id.max(nid);
+                                        }
+                                    }
+                                }
                                 return cmds;
                             }
                             let verified = self.verified_peers();
@@ -3318,9 +3374,16 @@ impl RoomEngine {
                             let allow_direct = self.peer_allow_direct(&from);
                             let Some(clean_sdp) = sanitize_and_validate_sdp(sdp, allow_direct)
                             else {
+                                if let Some(nid) = offer_neg_id.filter(|&n| n > 0) {
+                                    if let Some(p) = self.peers.get_mut(&from) {
+                                        if nid > p.rtc_neg_id {
+                                            p.dropped_offer_neg_id =
+                                                p.dropped_offer_neg_id.max(nid);
+                                        }
+                                    }
+                                }
                                 return cmds;
                             };
-                            let offer_neg_id = val.get("neg_id").and_then(Value::as_u64);
                             let relay_only = !allow_direct;
                             let peer = self.peers.get_mut(&from).expect("exists");
                             let need_new_pc = if let Some(nid) = offer_neg_id {
@@ -3349,6 +3412,7 @@ impl RoomEngine {
                                     ice_restart: false,
                                 });
                             }
+                            peer.dropped_offer_neg_id = 0;
                             peer.pc_answered_offer = true;
                             peer.dc_negotiation_started_ms = Some(now_ms);
                             cmds.push(RoomCommand::CreateAnswer {
@@ -3369,10 +3433,13 @@ impl RoomEngine {
                                 return cmds;
                             };
                             let ans_neg_id = val.get("neg_id").and_then(Value::as_u64);
-                            let Some(peer) = self.peers.get(&from) else {
+                            let Some(peer) = self.peers.get_mut(&from) else {
                                 return cmds;
                             };
-                            if peer.dc_created_relay_only.is_none() || peer.dc_open {
+                            if peer.dc_created_relay_only.is_none()
+                                || peer.dc_open
+                                || peer.pc_answered_offer
+                            {
                                 return cmds;
                             }
                             if let Some(nid) = ans_neg_id {
@@ -3380,6 +3447,7 @@ impl RoomEngine {
                                     return cmds;
                                 }
                             }
+                            peer.pc_answered_offer = true;
                             cmds.push(RoomCommand::SetRemoteAnswer {
                                 peer_id: from,
                                 remote_sdp: clean_sdp,
@@ -3456,29 +3524,73 @@ impl RoomEngine {
                             let is_offerer = self.is_offerer(&from);
                             if ask && is_offerer {
                                 let asked_relay = val.get("relay_only").and_then(Value::as_bool);
+                                let ask_ans_neg_id =
+                                    val.get("ans_neg_id").and_then(Value::as_u64);
+                                let dropped_neg_id =
+                                    val.get("dropped_neg_id").and_then(Value::as_u64);
                                 let desired_relay = !self.peer_allow_direct(&from);
-                                let (cur_relay, last_opt, dc_open, pc_answered_offer) = {
+                                let (
+                                    cur_relay,
+                                    last_opt,
+                                    last_fast_opt,
+                                    dc_open,
+                                    pc_answered_offer,
+                                    offerer_neg_id,
+                                    restart_attempt,
+                                    pending_retry_ms,
+                                ) = {
                                     let Some(p) = self.peers.get(&from) else {
                                         return cmds;
                                     };
                                     (
                                         p.dc_created_relay_only,
                                         p.last_restart_ask_ms,
+                                        p.last_fast_restart_ms,
                                         p.dc_open,
                                         p.pc_answered_offer,
+                                        p.rtc_neg_id,
+                                        p.restart_attempt,
+                                        p.next_retry_at_ms,
                                     )
                                 };
-                                // Ignore redundant restart asks only when the offerer already has
-                                // a fresh, unanswered negotiation on the matching policy.
-                                if asked_relay.is_some()
-                                    && cur_relay == Some(desired_relay)
-                                    && !dc_open
-                                    && !pc_answered_offer
+                                // Ignore multi-socket reordered asks generated before the answerer
+                                // answered the current negotiation.
+                                if !dc_open
+                                    && pc_answered_offer
+                                    && ask_ans_neg_id.is_some_and(|a| a < offerer_neg_id)
                                 {
                                     return cmds;
                                 }
-                                let cooldown = if asked_relay.is_some() && cur_relay != Some(desired_relay) {
-                                    1_000
+                                let peer_dropped_current =
+                                    offerer_neg_id > 0 && dropped_neg_id == Some(offerer_neg_id);
+                                // Ignore redundant restart asks during an in-flight unanswered negotiation on
+                                // the matching policy unless the answerer explicitly reports having dropped
+                                // this exact neg_id before granting trust.
+                                if asked_relay == Some(desired_relay)
+                                    && cur_relay == Some(desired_relay)
+                                    && !dc_open
+                                    && !pc_answered_offer
+                                    && !peer_dropped_current
+                                {
+                                    return cmds;
+                                }
+                                let has_no_pc = cur_relay.is_none() && !dc_open;
+                                let policy_mismatch =
+                                    cur_relay.is_some() && cur_relay != Some(desired_relay);
+                                let in_backoff = restart_attempt > 0 && pending_retry_ms.is_some();
+                                let fast_window_available = last_fast_opt.is_none_or(|t| {
+                                    now_ms.saturating_sub(t) >= self.limits.restart_cooldown_ms
+                                });
+                                // Allow at most one 500 ms fast convergence per restart_cooldown_ms window
+                                // (and never preempt an active DcClosed/timeout backoff ladder on a rate-limited ask).
+                                let fast_eligible = fast_window_available
+                                    && !in_backoff
+                                    && (has_no_pc
+                                        || policy_mismatch
+                                        || ((dc_open || pc_answered_offer)
+                                            && asked_relay == Some(desired_relay)));
+                                let cooldown = if fast_eligible {
+                                    500.min(self.limits.restart_cooldown_ms)
                                 } else {
                                     self.limits.restart_cooldown_ms
                                 };
@@ -3486,9 +3598,23 @@ impl RoomEngine {
                                     None => true,
                                     Some(last) => now_ms.saturating_sub(last) >= cooldown,
                                 };
+                                let will_initiate =
+                                    !(asked_relay == Some(true) && !self.has_turn_servers);
                                 if allowed {
                                     let peer = self.peers.get_mut(&from).expect("exists");
-                                    let had_pc = peer.dc_created_relay_only.is_some() || peer.dc_open;
+                                    let had_pc =
+                                        peer.dc_created_relay_only.is_some() || peer.dc_open;
+                                    if !had_pc && !will_initiate {
+                                        if peer.restart_attempt == 0 {
+                                            peer.next_retry_at_ms = None;
+                                        }
+                                        return cmds;
+                                    }
+                                    if last_opt.is_some_and(|l| {
+                                        now_ms.saturating_sub(l) < self.limits.restart_cooldown_ms
+                                    }) {
+                                        peer.last_fast_restart_ms = Some(now_ms);
+                                    }
                                     peer.last_restart_ask_ms = Some(now_ms);
                                     peer.restart_attempt = 0;
                                     peer.next_retry_at_ms = None;
@@ -3501,7 +3627,59 @@ impl RoomEngine {
                                             peer_id: from.clone(),
                                         });
                                     }
-                                    self.maybe_initiate_webrtc(&from, now_ms, &mut cmds);
+                                    if will_initiate {
+                                        self.maybe_initiate_webrtc(&from, now_ms, &mut cmds);
+                                    }
+                                } else {
+                                    let pc_is_dead = !has_no_pc
+                                        && (dc_open || pc_answered_offer || peer_dropped_current);
+                                    if has_no_pc || pc_is_dead {
+                                        let peer = self.peers.get_mut(&from).expect("exists");
+                                        let was_dc_open = peer.dc_open;
+                                        let prev_started = peer.dc_negotiation_started_ms;
+                                        if pc_is_dead {
+                                            cmds.push(RoomCommand::ClosePeerConnection {
+                                                peer_id: from.clone(),
+                                            });
+                                            peer.dc_open = false;
+                                            peer.dc_created_relay_only = None;
+                                            peer.pc_answered_offer = false;
+                                            peer.dc_negotiation_started_ms = None;
+                                        }
+                                        if !will_initiate {
+                                            if peer.restart_attempt == 0 {
+                                                peer.next_retry_at_ms = None;
+                                            }
+                                            if peer
+                                                .last_fast_restart_ms
+                                                .is_some_and(|t| t > now_ms)
+                                            {
+                                                peer.last_fast_restart_ms = None;
+                                            }
+                                        } else if !in_backoff {
+                                            if let Some(last) = last_opt {
+                                                let mut retry_at = last.saturating_add(cooldown);
+                                                if pc_is_dead && !was_dc_open {
+                                                    if let Some(started) = prev_started {
+                                                        retry_at = retry_at.min(
+                                                            started.saturating_add(
+                                                                self.limits.dc_open_timeout_ms,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                if peer
+                                                    .next_retry_at_ms
+                                                    .is_none_or(|cur| retry_at < cur)
+                                                {
+                                                    peer.next_retry_at_ms = Some(retry_at);
+                                                    if fast_eligible {
+                                                        peer.last_fast_restart_ms = Some(retry_at);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3944,31 +4122,75 @@ impl RoomEngine {
                         peer.dc_negotiation_started_ms = None;
                         peer.restart_attempt = 0;
                         peer.next_retry_at_ms = None;
+                        if peer.last_fast_restart_ms.is_some_and(|t| t > now_ms) {
+                            peer.last_fast_restart_ms = None;
+                        }
                         if is_offerer {
                             self.maybe_initiate_webrtc(&peer_id, now_ms, &mut cmds);
                         } else {
-                            let ask = json!({
-                                "kind": "restart",
-                                "ask": true,
-                                "relay_only": desired_relay_only,
-                            })
-                            .to_string();
-                            if let Some(cmd) = self.seal_control_to(&peer_id, &ask) {
-                                cmds.push(cmd);
-                            }
+                            self.emit_restart_ask(
+                                &peer_id,
+                                desired_relay_only,
+                                allow_direct || self.has_turn_servers,
+                                &mut cmds,
+                            );
                             self.maybe_initiate_webrtc(&peer_id, now_ms, &mut cmds);
                         }
                     } else if !had_pc {
+                        if is_offerer && !allow_direct && !self.has_turn_servers {
+                            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                                if peer.restart_attempt == 0 {
+                                    peer.next_retry_at_ms = None;
+                                }
+                                if peer.last_fast_restart_ms.is_some_and(|t| t > now_ms) {
+                                    peer.last_fast_restart_ms = None;
+                                }
+                            }
+                        }
+                        let pending_dropped = if !is_offerer && allow_direct {
+                            self.peers
+                                .get(&peer_id)
+                                .map(|p| p.dropped_offer_neg_id)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if !is_offerer
+                            && allow_direct
+                            && (pending_dropped > 0 || (was_resolved && changed))
+                        {
+                            self.emit_restart_ask(&peer_id, desired_relay_only, true, &mut cmds);
+                        }
                         self.maybe_initiate_webrtc(&peer_id, now_ms, &mut cmds);
                     }
                 }
             }
 
             RoomInput::SetHasTurnServers { available } => {
+                let became_available = available && !self.has_turn_servers;
                 self.has_turn_servers = available;
                 if available {
                     let peer_ids: Vec<String> = self.verified_peers();
-                    for id in peer_ids {
+                    for id in peer_ids.iter().cloned() {
+                        if !self.is_offerer(&id)
+                            && self.peer_can_attempt_webrtc(&id)
+                            && allows_direct_in_mesh(
+                                &self.self_peer_id,
+                                &id,
+                                &peer_ids,
+                                self.limits.max_direct_peers,
+                            )
+                        {
+                            let should_ask = self.peers.get(&id).is_some_and(|p| {
+                                !p.dc_open
+                                    && p.dc_created_relay_only.is_none()
+                                    && (p.dropped_offer_neg_id > 0 || became_available)
+                            });
+                            if should_ask {
+                                let desired_relay_only = !self.peer_allow_direct(&id);
+                                self.emit_restart_ask(&id, desired_relay_only, true, &mut cmds);
+                            }
+                        }
                         self.maybe_initiate_webrtc(&id, now_ms, &mut cmds);
                     }
                 }

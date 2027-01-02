@@ -16,8 +16,8 @@ let ffiTarget: Target = useLocalXCFramework
     )
     : .binaryTarget(
         name: "ap2p_ffiFFI",
-        url: "https://github.com/weird-community/ap2p-swift/releases/download/v0.1.2/ap2p_ffi.xcframework.zip",
-        checksum: "47bb97d1de696dc2abb2a0d67da3a7764eeefb6965f9735a8adee2837dc9540d"
+        url: "https://github.com/weird-community/ap2p-swift/releases/download/v0.1.3/ap2p_ffi.xcframework.zip",
+        checksum: "036c46622699cf06b01cd3410f7cdbf387601611bcc3fce641558acda0888cb5"
     )
 
 var targets: [Target] = [

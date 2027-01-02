@@ -2333,3 +2333,501 @@ fn late_trust_promotion_ignores_redundant_restart_and_drops_stale_ice_and_answer
     assert!(a.handle_input(1023, &mut rng, RoomInput::WsSignal { from: id_b.into(), payload: ans1 }).is_empty());
     assert!(a.handle_input(1024, &mut rng, RoomInput::WsSignal { from: id_b.into(), payload: ice1 }).is_empty());
 }
+
+#[test]
+fn trust_withdraw_and_regrant_without_turn_converges_both_roles() {
+    let cfg = NamespaceConfig::new("org.example.rtc-retrust/v1").unwrap();
+    let secret = RoomSecret::from_bytes(vec![0x66u8; 32]).unwrap();
+    let mut rng = DetRng(2029);
+    let sdp_offer = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n";
+    let sdp_ans = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n";
+
+    // x_is_offerer == true, then x_is_offerer == false
+    for x_is_offerer in [true, false] {
+        let id_x = if x_is_offerer { "0000000000000000000000000000001a" } else { "0000000000000000000000000000002b" };
+        let id_y = if x_is_offerer { "0000000000000000000000000000002b" } else { "0000000000000000000000000000001a" };
+        let mut x = RoomEngine::new(cfg.clone(), secret.clone(), id_x.into(), None, IpPrivacy::TrustedDirect, false, RoomLimits::default(), 1000, &mut rng).unwrap();
+        let mut y = RoomEngine::new(cfg.clone(), secret.clone(), id_y.into(), None, IpPrivacy::TrustedDirect, false, RoomLimits::default(), 1000, &mut rng).unwrap();
+
+        let mut q = Vec::new();
+        for c in x.handle_input(1000, &mut rng, RoomInput::RosterUpdate { peers: vec![id_y.into()] }) {
+            q.push((id_x.to_string(), c));
+        }
+        for c in y.handle_input(1000, &mut rng, RoomInput::RosterUpdate { peers: vec![id_x.into()] }) {
+            q.push((id_y.to_string(), c));
+        }
+        let mut now = 1001u64;
+        while !q.is_empty() {
+            let batch = std::mem::take(&mut q);
+            for (sender, cmd) in batch {
+                match cmd {
+                    RoomCommand::SendWsSignal { to, payload } => {
+                        let target = if to == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::WsSignal { from: sender, payload }) {
+                            q.push((to.clone(), nc));
+                        }
+                    }
+                    RoomCommand::EmitPeerVerified { peer_id, .. } => {
+                        let target = if sender == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id, trusted: true }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateOffer { peer_id } => {
+                        let target = if sender == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::LocalOffer { peer_id, sdp: sdp_offer.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateAnswer { peer_id, .. } => {
+                        let target = if sender == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::LocalAnswer { peer_id, sdp: sdp_ans.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            now += 1;
+        }
+        let _ = x.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_y.into() });
+        let _ = y.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_x.into() });
+        assert_eq!(x.peer_transport(id_y), Some("direct_rtc"));
+        assert_eq!(y.peer_transport(id_x), Some("direct_rtc"));
+
+        // Withdraw trust on X at now + 100ms
+        now += 100;
+        let wd = x.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_y.into(), trusted: false });
+        assert!(wd.iter().any(|c| matches!(c, RoomCommand::ClosePeerConnection { .. })));
+        assert_eq!(x.peer_transport(id_y), Some("signaling"));
+        for c in wd {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                assert_eq!(to, id_y);
+                let y_wd = y.handle_input(now + 1, &mut rng, RoomInput::WsSignal { from: id_x.into(), payload });
+                assert!(y_wd.iter().any(|cc| matches!(cc, RoomCommand::ClosePeerConnection { .. })));
+                assert!(!y_wd.iter().any(|cc| matches!(cc, RoomCommand::CreateOffer { .. })), "must not recreate offer for relay_only ask without TURN");
+                assert_eq!(y.peer_transport(id_x), Some("signaling"));
+            }
+        }
+        if x_is_offerer {
+            // Answerer observes DC close
+            let _ = y.handle_input(now + 2, &mut rng, RoomInput::DcClosed { peer_id: id_x.into() });
+            assert_eq!(y.peer_transport(id_x), Some("signaling"));
+        }
+
+        // Re-grant trust on X 700ms later -> must immediately re-negotiate without waiting 10s
+        now += 700;
+        let rg = x.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_y.into(), trusted: true });
+        for c in rg {
+            q.push((id_x.to_string(), c));
+        }
+        let mut saw_offer = false;
+        let mut saw_answer = false;
+        while !q.is_empty() {
+            let batch = std::mem::take(&mut q);
+            for (sender, cmd) in batch {
+                match cmd {
+                    RoomCommand::SendWsSignal { to, payload } => {
+                        let target = if to == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::WsSignal { from: sender, payload }) {
+                            q.push((to.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateOffer { peer_id } => {
+                        saw_offer = true;
+                        let target = if sender == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::LocalOffer { peer_id, sdp: sdp_offer.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateAnswer { peer_id, .. } => {
+                        saw_answer = true;
+                        let target = if sender == id_x { &mut x } else { &mut y };
+                        for nc in target.handle_input(now, &mut rng, RoomInput::LocalAnswer { peer_id, sdp: sdp_ans.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            now += 1;
+        }
+        assert!(saw_offer && saw_answer, "x_is_offerer={x_is_offerer}: re-grant must renegotiate immediately");
+        let _ = x.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_y.into() });
+        let _ = y.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_x.into() });
+        assert_eq!(x.peer_transport(id_y), Some("direct_rtc"));
+        assert_eq!(y.peer_transport(id_x), Some("direct_rtc"));
+    }
+}
+
+#[test]
+fn restart_ask_cooldown_blocks_spam_and_fast_toggle_recovers() {
+    let mut rng = DetRng(0xCAFE_BABE_1234_5678);
+    let cfg = NamespaceConfig::new("org.example.restart-sec/v1").unwrap();
+    let secret = RoomSecret::from_bytes(vec![0x42; 32]).unwrap();
+    let sdp_offer = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n";
+    let sdp_ans = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n";
+
+    // id_offer < id_ans => id_offer is offerer, id_ans is answerer.
+    let id_offer = "0000000000000000000000000000001a";
+    let id_ans = "0000000000000000000000000000002b";
+    let mut now = 10_000u64;
+    let mut offerer = RoomEngine::new(
+        cfg.clone(), secret.clone(), id_offer.into(), None,
+        IpPrivacy::TrustedDirect, false, RoomLimits::default(), now, &mut rng,
+    ).unwrap();
+    let mut answerer = RoomEngine::new(
+        cfg, secret, id_ans.into(), None,
+        IpPrivacy::TrustedDirect, false, RoomLimits::default(), now, &mut rng,
+    ).unwrap();
+
+    let mut q: Vec<(String, RoomCommand)> = Vec::new();
+    for c in offerer.handle_input(now, &mut rng, RoomInput::RosterUpdate { peers: vec![id_ans.into()] }) {
+        q.push((id_offer.to_string(), c));
+    }
+    for c in answerer.handle_input(now, &mut rng, RoomInput::RosterUpdate { peers: vec![id_offer.into()] }) {
+        q.push((id_ans.to_string(), c));
+    }
+    let pump = |now: &mut u64, rng: &mut DetRng, offerer: &mut RoomEngine, answerer: &mut RoomEngine, q: &mut Vec<(String, RoomCommand)>| -> (bool, bool) {
+        let mut saw_offer = false;
+        let mut saw_answer = false;
+        while !q.is_empty() {
+            let batch = std::mem::take(q);
+            for (sender, cmd) in batch {
+                match cmd {
+                    RoomCommand::SendWsSignal { to, payload } => {
+                        let target = if to == id_offer { &mut *offerer } else { &mut *answerer };
+                        for nc in target.handle_input(*now, rng, RoomInput::WsSignal { from: sender, payload }) {
+                            q.push((to.clone(), nc));
+                        }
+                    }
+                    RoomCommand::EmitPeerVerified { peer_id, .. } => {
+                        let target = if sender == id_offer { &mut *offerer } else { &mut *answerer };
+                        for nc in target.handle_input(*now, rng, RoomInput::SetPeerDirectTrust { peer_id, trusted: true }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateOffer { peer_id } => {
+                        saw_offer = true;
+                        let target = if sender == id_offer { &mut *offerer } else { &mut *answerer };
+                        for nc in target.handle_input(*now, rng, RoomInput::LocalOffer { peer_id, sdp: sdp_offer.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateAnswer { peer_id, .. } => {
+                        saw_answer = true;
+                        let target = if sender == id_offer { &mut *offerer } else { &mut *answerer };
+                        for nc in target.handle_input(*now, rng, RoomInput::LocalAnswer { peer_id, sdp: sdp_ans.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            *now += 1;
+        }
+        (saw_offer, saw_answer)
+    };
+    pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+
+    // 1a) Fast withdraw -> re-grant within 100 ms (< 500 ms) recovers via next_retry_at_ms on TimerTick.
+    let _ = offerer.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_ans.into() });
+    let _ = answerer.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_offer.into() });
+    now += 100;
+    for c in answerer.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: false }) {
+        q.push((id_ans.to_string(), c));
+    }
+    pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    assert_eq!(offerer.peer_transport(id_ans), Some("signaling"));
+
+    now += 100; // only 100 ms after withdraw
+    for c in answerer.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        q.push((id_ans.to_string(), c));
+    }
+    let (immediate_offer, _) = pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    assert!(!immediate_offer, "cooldown must still apply at +100 ms");
+
+    // 1b) A subsequent withdraw before the scheduled retry fires cancels next_retry_at_ms.
+    now += 100;
+    for c in answerer.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: false }) {
+        q.push((id_ans.to_string(), c));
+    }
+    pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    now += 500;
+    for c in offerer.handle_input(now, &mut rng, RoomInput::TimerTick) {
+        q.push((id_offer.to_string(), c));
+    }
+    let (cancelled_offer, _) = pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    assert!(!cancelled_offer, "stale retry must be cancelled by subsequent withdraw");
+
+    // 1c) Rapid re-grant 800 ms later (well inside 30s) must still recover immediately via the rolled-back fast slot.
+    now += 800;
+    for c in answerer.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        q.push((id_ans.to_string(), c));
+    }
+    let (re_offer, re_answer) = pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    assert!(re_offer && re_answer, "rolled-back fast slot must allow recovery without wedging");
+    let _ = offerer.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_ans.into() });
+    let _ = answerer.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_offer.into() });
+    assert_eq!(offerer.peer_transport(id_ans), Some("direct_rtc"));
+    now += 31_000;
+    for c in answerer.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: false }) {
+        q.push((id_ans.to_string(), c));
+    }
+    pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    now += 100;
+    for c in answerer.handle_input(now, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        q.push((id_ans.to_string(), c));
+    }
+    let (imm2, _) = pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    assert!(!imm2);
+    now += 500;
+    for c in offerer.handle_input(now, &mut rng, RoomInput::TimerTick) {
+        q.push((id_offer.to_string(), c));
+    }
+    let (tick_offer, tick_answer) = pump(&mut now, &mut rng, &mut offerer, &mut answerer, &mut q);
+    assert!(tick_offer && tick_answer, "fast toggle must recover via TimerTick without wedging");
+    let _ = offerer.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_ans.into() });
+    let _ = answerer.handle_input(now, &mut rng, RoomInput::DcOpen { peer_id: id_offer.into() });
+    assert_eq!(offerer.peer_transport(id_ans), Some("direct_rtc"));
+
+    // 2) With TURN available: withdraw -> regrant at +1s uses the single fast slot and converges;
+    //    a second toggle cycle 1s later is blocked by the full 30s restart_cooldown_ms.
+    let mut now2 = 20_000u64;
+    let cfg2 = NamespaceConfig::new("org.example.restart-turn/v1").unwrap();
+    let sec2 = RoomSecret::from_bytes(vec![0x43; 32]).unwrap();
+    let mut o2 = RoomEngine::new(
+        cfg2.clone(), sec2.clone(), id_offer.into(), None,
+        IpPrivacy::TrustedDirect, true, RoomLimits::default(), now2, &mut rng,
+    ).unwrap();
+    let mut a2 = RoomEngine::new(
+        cfg2, sec2, id_ans.into(), None,
+        IpPrivacy::TrustedDirect, true, RoomLimits::default(), now2, &mut rng,
+    ).unwrap();
+    let mut q2 = Vec::new();
+    for c in o2.handle_input(now2, &mut rng, RoomInput::RosterUpdate { peers: vec![id_ans.into()] }) {
+        q2.push((id_offer.to_string(), c));
+    }
+    for c in a2.handle_input(now2, &mut rng, RoomInput::RosterUpdate { peers: vec![id_offer.into()] }) {
+        q2.push((id_ans.to_string(), c));
+    }
+    pump(&mut now2, &mut rng, &mut o2, &mut a2, &mut q2);
+    let _ = o2.handle_input(now2, &mut rng, RoomInput::DcOpen { peer_id: id_ans.into() });
+    let _ = a2.handle_input(now2, &mut rng, RoomInput::DcOpen { peer_id: id_offer.into() });
+
+    let mut spam_q = Vec::new();
+    for c in a2.handle_input(now2, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: false }) {
+        spam_q.push((id_ans.to_string(), c));
+    }
+    let (first_restart, _) = pump(&mut now2, &mut rng, &mut o2, &mut a2, &mut spam_q);
+    assert!(first_restart);
+    let _ = o2.handle_input(now2, &mut rng, RoomInput::DcOpen { peer_id: id_ans.into() });
+    let _ = a2.handle_input(now2, &mut rng, RoomInput::DcOpen { peer_id: id_offer.into() });
+    assert_eq!(a2.peer_transport(id_offer), Some("relayed_rtc"));
+
+    now2 += 1_000;
+    for c in a2.handle_input(now2, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        spam_q.push((id_ans.to_string(), c));
+    }
+    let (fast_regrant, fast_regrant_ans) = pump(&mut now2, &mut rng, &mut o2, &mut a2, &mut spam_q);
+    assert!(fast_regrant && fast_regrant_ans, "with-TURN re-grant must converge using the one-shot fast slot");
+    let _ = o2.handle_input(now2, &mut rng, RoomInput::DcOpen { peer_id: id_ans.into() });
+    let _ = a2.handle_input(now2, &mut rng, RoomInput::DcOpen { peer_id: id_offer.into() });
+    assert_eq!(o2.peer_transport(id_ans), Some("direct_rtc"));
+
+    // Second withdraw -> regrant 1 s later closes dead PC locally (agreeing on signaling) while deferring re-offer to cooldown.
+    now2 += 1_000;
+    for c in a2.handle_input(now2, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: false }) {
+        spam_q.push((id_ans.to_string(), c));
+    }
+    let (spam_wd, _) = pump(&mut now2, &mut rng, &mut o2, &mut a2, &mut spam_q);
+    assert!(!spam_wd, "second withdraw inside 30s must defer re-offer after fast slot is spent");
+    assert_eq!(o2.peer_transport(id_ans), Some("signaling"), "offerer must close dead PC locally on policy mismatch");
+    // Re-offer fires cleanly once full cooldown elapses (not preempted early).
+    let early_turn_tick = o2.handle_input(now2 + 1_000, &mut rng, RoomInput::TimerTick);
+    assert!(!early_turn_tick.iter().any(|c| matches!(c, RoomCommand::CreateOffer { .. })));
+    let late_turn_tick = o2.handle_input(now2 + 30_000, &mut rng, RoomInput::TimerTick);
+    assert!(late_turn_tick.iter().any(|c| matches!(c, RoomCommand::CreateOffer { .. })), "deferred re-offer must fire once full cooldown elapses");
+
+    // 3) DcClosed backoff ladder must not be preempted by an ask 600 ms after a previous ask.
+    let _ = o2.handle_input(now2, &mut rng, RoomInput::DcClosed { peer_id: id_ans.into() });
+    let mut backoff_q = Vec::new();
+    for c in a2.handle_input(now2 + 100, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        backoff_q.push((id_ans.to_string(), c));
+    }
+    let mut t_b = now2 + 100;
+    let (preempted, _) = pump(&mut t_b, &mut rng, &mut o2, &mut a2, &mut backoff_q);
+    assert!(!preempted, "ask during active DcClosed backoff must not preempt ladder");
+    // Firing TimerTick at +600ms (before 2000ms ladder) must still emit zero offers.
+    let early_tick = o2.handle_input(now2 + 600, &mut rng, RoomInput::TimerTick);
+    assert!(!early_tick.iter().any(|c| matches!(c, RoomCommand::CreateOffer { .. })));
+
+    // 4) Unanswered in-flight matching ask (before offer arrives at answerer) is ignored.
+    let mut o3 = RoomEngine::new(
+        NamespaceConfig::new("org.example.restart-unans/v1").unwrap(),
+        RoomSecret::from_bytes(vec![0x44; 32]).unwrap(),
+        id_offer.into(), None,
+        IpPrivacy::TrustedDirect, true, RoomLimits::default(), 30_000, &mut rng,
+    ).unwrap();
+    let mut a3 = RoomEngine::new(
+        NamespaceConfig::new("org.example.restart-unans/v1").unwrap(),
+        RoomSecret::from_bytes(vec![0x44; 32]).unwrap(),
+        id_ans.into(), None,
+        IpPrivacy::TrustedDirect, true, RoomLimits::default(), 30_000, &mut rng,
+    ).unwrap();
+    let mut t3 = 30_000u64;
+    let mut q3 = Vec::new();
+    for c in o3.handle_input(t3, &mut rng, RoomInput::RosterUpdate { peers: vec![id_ans.into()] }) {
+        q3.push((id_offer.to_string(), c));
+    }
+    for c in a3.handle_input(t3, &mut rng, RoomInput::RosterUpdate { peers: vec![id_offer.into()] }) {
+        q3.push((id_ans.to_string(), c));
+    }
+    while !q3.is_empty() {
+        let batch = std::mem::take(&mut q3);
+        for (sender, cmd) in batch {
+            match cmd {
+                RoomCommand::SendWsSignal { to, payload } => {
+                    let target = if to == id_offer { &mut o3 } else { &mut a3 };
+                    for nc in target.handle_input(t3, &mut rng, RoomInput::WsSignal { from: sender, payload }) {
+                        q3.push((to.clone(), nc));
+                    }
+                }
+                RoomCommand::EmitPeerVerified { peer_id, .. } => {
+                    let target = if sender == id_offer { &mut o3 } else { &mut a3 };
+                    // Start untrusted on answerer, trusted on offerer; do not send LocalOffer.
+                    let tr = sender == id_offer;
+                    for nc in target.handle_input(t3, &mut rng, RoomInput::SetPeerDirectTrust { peer_id, trusted: tr }) {
+                        q3.push((sender.clone(), nc));
+                    }
+                }
+                _ => {}
+            }
+        }
+        t3 += 1;
+    }
+    // Answerer now transitions false -> true and sends a matching relay_only:false ask (> 500 ms later)
+    // without having dropped any offer. Offerer must ignore it as redundant.
+    t3 += 2_000;
+    let mut q4 = Vec::new();
+    for c in a3.handle_input(t3, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        if let RoomCommand::SendWsSignal { payload, .. } = c {
+            for nc in o3.handle_input(t3, &mut rng, RoomInput::WsSignal { from: id_ans.into(), payload }) {
+                q4.push(nc);
+            }
+        }
+    }
+    assert!(!q4.iter().any(|c| matches!(c, RoomCommand::CreateOffer { .. })), "redundant matching unanswered ask must be ignored");
+
+    // 5) Dead pending offer recovery via dropped_neg_id (no TURN): even on final ladder attempt,
+    //    when answerer drops the offer and later grants trust, offerer immediately re-offers.
+    let mut o4 = RoomEngine::new(
+        NamespaceConfig::new("org.example.restart-dead/v1").unwrap(),
+        RoomSecret::from_bytes(vec![0x45; 32]).unwrap(),
+        id_offer.into(), None,
+        IpPrivacy::TrustedDirect, false, RoomLimits::default(), 40_000, &mut rng,
+    ).unwrap();
+    let mut a4 = RoomEngine::new(
+        NamespaceConfig::new("org.example.restart-dead/v1").unwrap(),
+        RoomSecret::from_bytes(vec![0x45; 32]).unwrap(),
+        id_ans.into(), None,
+        IpPrivacy::TrustedDirect, false, RoomLimits::default(), 40_000, &mut rng,
+    ).unwrap();
+    let mut t4 = 40_000u64;
+    let mut qd = Vec::new();
+    for c in o4.handle_input(t4, &mut rng, RoomInput::RosterUpdate { peers: vec![id_ans.into()] }) {
+        qd.push((id_offer.to_string(), c));
+    }
+    for c in a4.handle_input(t4, &mut rng, RoomInput::RosterUpdate { peers: vec![id_offer.into()] }) {
+        qd.push((id_ans.to_string(), c));
+    }
+    let deliver_offer = |t: &mut u64, rng: &mut DetRng, o: &mut RoomEngine, a: &mut RoomEngine, q: &mut Vec<(String, RoomCommand)>| {
+        while !q.is_empty() {
+            let batch = std::mem::take(q);
+            for (sender, cmd) in batch {
+                match cmd {
+                    RoomCommand::SendWsSignal { to, payload } => {
+                        let target = if to == id_offer { &mut *o } else { &mut *a };
+                        for nc in target.handle_input(*t, rng, RoomInput::WsSignal { from: sender, payload }) {
+                            q.push((to.clone(), nc));
+                        }
+                    }
+                    RoomCommand::EmitPeerVerified { peer_id, .. } => {
+                        let target = if sender == id_offer { &mut *o } else { &mut *a };
+                        let tr = sender == id_offer;
+                        for nc in target.handle_input(*t, rng, RoomInput::SetPeerDirectTrust { peer_id, trusted: tr }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    RoomCommand::CreateOffer { peer_id } => {
+                        let target = if sender == id_offer { &mut *o } else { &mut *a };
+                        for nc in target.handle_input(*t, rng, RoomInput::LocalOffer { peer_id, sdp: sdp_offer.into() }) {
+                            q.push((sender.clone(), nc));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            *t += 1;
+        }
+    };
+    deliver_offer(&mut t4, &mut rng, &mut o4, &mut a4, &mut qd);
+    // Cycle offerer through dc_open_timeout_ms + entire retry ladder so the final attempt is dead/pending.
+    for step_ms in [10_100u64, 10_100, 2_100, 10_100, 5_100, 10_100, 8_100] {
+        t4 += step_ms;
+        for c in o4.handle_input(t4, &mut rng, RoomInput::TimerTick) {
+            qd.push((id_offer.to_string(), c));
+        }
+        deliver_offer(&mut t4, &mut rng, &mut o4, &mut a4, &mut qd);
+    }
+    // Answerer now grants trust -> dropped_neg_id causes immediate re-offer and answer.
+    t4 += 100;
+    let mut recover_q = Vec::new();
+    for c in a4.handle_input(t4, &mut rng, RoomInput::SetPeerDirectTrust { peer_id: id_offer.into(), trusted: true }) {
+        recover_q.push((id_ans.to_string(), c));
+    }
+    let (rec_offer, rec_ans) = pump(&mut t4, &mut rng, &mut o4, &mut a4, &mut recover_q);
+    assert!(rec_offer && rec_ans, "dead pending offer on final ladder attempt must recover via dropped_neg_id");
+
+    // 6) Dead pending offer recovery when TURN becomes available on untrusted answerer.
+    let mut o5 = RoomEngine::new(
+        NamespaceConfig::new("org.example.restart-turn-late/v1").unwrap(),
+        RoomSecret::from_bytes(vec![0x46; 32]).unwrap(),
+        id_offer.into(), None,
+        IpPrivacy::TrustedDirect, false, RoomLimits::default(), 50_000, &mut rng,
+    ).unwrap();
+    let mut a5 = RoomEngine::new(
+        NamespaceConfig::new("org.example.restart-turn-late/v1").unwrap(),
+        RoomSecret::from_bytes(vec![0x46; 32]).unwrap(),
+        id_ans.into(), None,
+        IpPrivacy::TrustedDirect, false, RoomLimits::default(), 50_000, &mut rng,
+    ).unwrap();
+    let mut t5 = 50_000u64;
+    let mut q5 = Vec::new();
+    for c in o5.handle_input(t5, &mut rng, RoomInput::RosterUpdate { peers: vec![id_ans.into()] }) {
+        q5.push((id_offer.to_string(), c));
+    }
+    for c in a5.handle_input(t5, &mut rng, RoomInput::RosterUpdate { peers: vec![id_offer.into()] }) {
+        q5.push((id_ans.to_string(), c));
+    }
+    deliver_offer(&mut t5, &mut rng, &mut o5, &mut a5, &mut q5);
+    for step_ms in [10_100u64, 10_100, 2_100, 10_100, 5_100, 10_100, 8_100] {
+        t5 += step_ms;
+        for c in o5.handle_input(t5, &mut rng, RoomInput::TimerTick) {
+            q5.push((id_offer.to_string(), c));
+        }
+        deliver_offer(&mut t5, &mut rng, &mut o5, &mut a5, &mut q5);
+    }
+    // TURN arrives on offerer (after ladder is exhausted) and on answerer -> answerer sends
+    // restart ask with dropped_neg_id and wakes offerer into a relay-only offer + answer.
+    t5 += 100;
+    let mut turn_q = Vec::new();
+    for c in o5.handle_input(t5, &mut rng, RoomInput::SetHasTurnServers { available: true }) {
+        turn_q.push((id_offer.to_string(), c));
+    }
+    for c in a5.handle_input(t5, &mut rng, RoomInput::SetHasTurnServers { available: true }) {
+        turn_q.push((id_ans.to_string(), c));
+    }
+    let (turn_offer, turn_ans) = pump(&mut t5, &mut rng, &mut o5, &mut a5, &mut turn_q);
+    assert!(turn_offer && turn_ans, "SetHasTurnServers(true) on answerer must recover dead pending offer via dropped_neg_id");
+}
